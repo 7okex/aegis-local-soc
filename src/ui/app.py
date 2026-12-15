@@ -43,7 +43,15 @@ try:
     from src.sensor.live_capture import parse_tshark_line
 except ImportError:
     parse_tshark_line = None  # type: ignore[assignment]
-from src.sensor.pcap_reader import read_pcap_packets
+import src.sensor.pcap_reader as _pcap_mod
+
+
+def _load_pcap_compat(path: str) -> list[dict]:
+    for fn_name in ("read_pcap_packets", "read_pcap", "load_pcap", "parse_pcap"):
+        fn = getattr(_pcap_mod, fn_name, None)
+        if callable(fn):
+            return list(fn(path))
+    raise AttributeError("No se encontró función lectora en src.sensor.pcap_reader")
 
 MITRE_PLAIN_ES: dict[str, tuple[str, str]] = {
     "T1046": (
@@ -615,7 +623,7 @@ def render_dashboard() -> None:
                                 tmp_f.write(uploaded_pcap.getvalue())
                                 tmp_path = tmp_f.name
                             try:
-                                pkts = read_pcap_packets(tmp_path)
+                                pkts = _load_pcap_compat(tmp_path)
                                 res = _ingest_packets_into_soc(
                                     packets=pkts,
                                     db_path=db_path,
@@ -929,4 +937,5 @@ def render_dashboard() -> None:
 
 if __name__ == "__main__":
     render_dashboard()
+
 
