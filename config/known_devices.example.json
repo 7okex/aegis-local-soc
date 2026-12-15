@@ -1,0 +1,23 @@
+{
+  "127.0.0.1": {
+    "known": true,
+    "hostname": "localhost",
+    "mac": "00:00:00:00:00:00",
+    "role": "Interfaz Loopback Local",
+    "trusted": true
+  },
+  "192.168.1.1": {
+    "known": true,
+    "hostname": "gateway-router.local",
+    "mac": "00:11:22:33:44:01",
+    "role": "Gateway / Router Principal de Subred",
+    "trusted": true
+  },
+  "192.168.1.10": {
+    "known": true,
+    "hostname": "workstation-soc.local",
+    "mac": "00:11:22:33:44:10",
+    "role": "Estación de Trabajo Principal",
+    "trusted": true
+  }
+}

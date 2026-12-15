@@ -1,0 +1,43 @@
+# Entornos virtuales y caché Python
+.venv/
+venv/
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+dist/
+build/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+
+# Base de datos SQLite local y ficheros WAL/SHM
+data/soc.db
+data/soc.db-wal
+data/soc.db-shm
+data/soc.db*
+
+# Artefactos de ML entrenados y capturas de red reales/sintéticas
+data/models/*.joblib
+data/models/*.pkl
+data/sample_pcaps/*.pcap
+data/sample_pcaps/*.pcapng
+
+# Inventario real de red local (usar config/known_devices.example.json como plantilla)
+config/known_devices.json
+
+# Documentación interna / especificaciones locales opcionales
+docs/specs/
+
+# Secretos y entorno local
+.env
+.env.*
+!.env.example
+
+# Archivos de sistema operativo y editores
+.DS_Store
+Thumbs.db
+.vscode/*
+!.vscode/settings.json
+!.vscode/extensions.json
+.idea/

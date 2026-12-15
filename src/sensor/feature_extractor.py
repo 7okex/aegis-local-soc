@@ -1,0 +1,117 @@
+"""Extractor de las 8 características numéricas por ventana de 10s y src_ip."""
+
+from __future__ import annotations
+
+import math
+from collections import Counter, defaultdict
+from collections.abc import Iterable
+from datetime import datetime, timezone
+
+from src.db.models import FlowWindow
+from src.sensor.pcap_reader import PacketRecord
+
+FEATURE_NAMES: tuple[str, ...] = (
+    "packet_count",
+    "byte_count",
+    "unique_dst_ips",
+    "unique_dst_ports",
+    "syn_ack_ratio",
+    "avg_packet_size",
+    "dns_query_count",
+    "max_dns_entropy",
+)
+
+
+def compute_shannon_entropy(text: str) -> float:
+    """Calcula la entropía de Shannon (en bits/carácter) de una cadena."""
+    if not text:
+        return 0.0
+    counts = Counter(text)
+    length = len(text)
+    entropy = -sum((count / length) * math.log2(count / length) for count in counts.values())
+    return round(entropy, 6)
+
+
+def compute_subdomain_entropy(domain: str) -> float:
+    """Calcula la entropía de Shannon del subdominio izquierdo (domain.split('.')[0])."""
+    cleaned = domain.strip().rstrip(".").lower()
+    if not cleaned:
+        return 0.0
+    left_label = cleaned.split(".")[0]
+    return compute_shannon_entropy(left_label)
+
+
+def _format_utc_iso(epoch_seconds: float) -> str:
+    """Formatea un timestamp Unix a cadena ISO-8601 UTC."""
+    return datetime.fromtimestamp(epoch_seconds, tz=timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def _build_flow_window(
+    src_ip: str,
+    window_start_ts: float,
+    window_end_ts: float,
+    packets: list[PacketRecord],
+) -> FlowWindow:
+    """Agrega una lista de paquetes de una ventana y src_ip en un FlowWindow."""
+    packet_count = len(packets)
+    byte_count = sum(pkt.length for pkt in packets)
+
+    dst_ip_counts = Counter(pkt.dst_ip for pkt in packets if pkt.dst_ip)
+    dst_ip_sample = dst_ip_counts.most_common(1)[0][0] if dst_ip_counts else None
+    unique_dst_ips = len(dst_ip_counts)
+
+    unique_dst_ports = len({pkt.dst_port for pkt in packets if pkt.dst_port is not None})
+
+    syn_count = sum(1 for pkt in packets if pkt.is_tcp_syn)
+    ack_count = sum(1 for pkt in packets if pkt.is_tcp_ack)
+    syn_ack_ratio = round(syn_count / (ack_count + 1), 6)
+
+    avg_packet_size = round(byte_count / packet_count, 6) if packet_count > 0 else 0.0
+
+    dns_query_count = sum(1 for pkt in packets if pkt.is_dns_query)
+    max_dns_entropy = max(
+        (compute_subdomain_entropy(pkt.dns_qname) for pkt in packets if pkt.dns_qname),
+        default=0.0,
+    )
+
+    return FlowWindow(
+        window_start=_format_utc_iso(window_start_ts),
+        window_end=_format_utc_iso(window_end_ts),
+        src_ip=src_ip,
+        dst_ip_sample=dst_ip_sample,
+        packet_count=packet_count,
+        byte_count=byte_count,
+        unique_dst_ips=unique_dst_ips,
+        unique_dst_ports=unique_dst_ports,
+        syn_ack_ratio=syn_ack_ratio,
+        avg_packet_size=avg_packet_size,
+        dns_query_count=dns_query_count,
+        max_dns_entropy=max_dns_entropy,
+    )
+
+
+def extract_flow_windows(
+    packets: Iterable[PacketRecord],
+    window_seconds: int = 10,
+) -> list[FlowWindow]:
+    """Agrupa paquetes en ventanas de `window_seconds` segundos por `src_ip`."""
+    if window_seconds <= 0:
+        raise ValueError("window_seconds debe ser un entero positivo.")
+
+    buckets: dict[tuple[float, str], list[PacketRecord]] = defaultdict(list)
+    for pkt in packets:
+        bucket_start = float(math.floor(pkt.timestamp / window_seconds) * window_seconds)
+        buckets[(bucket_start, pkt.src_ip)].append(pkt)
+
+    windows: list[FlowWindow] = []
+    for (bucket_start, src_ip) in sorted(buckets.keys(), key=lambda key: (key[0], key[1])):
+        window_packets = buckets[(bucket_start, src_ip)]
+        windows.append(
+            _build_flow_window(
+                src_ip=src_ip,
+                window_start_ts=bucket_start,
+                window_end_ts=bucket_start + window_seconds,
+                packets=window_packets,
+            )
+        )
+    return windows
