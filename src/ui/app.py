@@ -1,4 +1,4 @@
-﻿"""Consola Ejecutiva Local Agentic SOC — Arquitectura MSSP Multi-Tenant & ENS (RD 311/2022)."""
+"""Consola Ejecutiva Local Agentic SOC — Arquitectura MSSP Multi-Tenant & ENS (RD 311/2022)."""
 
 from __future__ import annotations
 
@@ -29,7 +29,6 @@ from src.agents.llm_provider import (
     load_soc_settings,
 )
 from src.agents.tools import SOCDependencies
-from src.agents.triage_agent import triage_single_alert
 from src.db.database import (
     DEFAULT_DB_PATH,
     fetch_alerts,
@@ -782,10 +781,37 @@ def render_dashboard() -> None:
                 st.json(json.loads(chosen_alert["features_json"]))
 
             if st.button("Ejecutar Comparativa Lado a Lado", type="primary", width="stretch"):
+                from src.agents import triage_agent as _triage_mod
+                from src.ml.rules_engine import evaluate_rules as _eval_rules
+                from src.db.models import FlowWindow as _FlowWindow, TriageReport as _TriageReport
+
+                feats_dict = json.loads(chosen_alert.get("features_json") or "{}")
+                fw = _FlowWindow(
+                    window_start=str(chosen_alert.get("timestamp") or "2026-01-01T00:00:00Z"),
+                    window_end=str(chosen_alert.get("timestamp") or "2026-01-01T00:00:05Z"),
+                    src_ip=str(chosen_alert.get("src_ip") or "0.0.0.0"),
+                    dst_ip_sample=chosen_alert.get("dst_ip_sample"),
+                    packet_count=int(feats_dict.get("packet_count", 0)),
+                    byte_count=int(feats_dict.get("byte_count", 0)),
+                    unique_dst_ips=int(feats_dict.get("unique_dst_ips", 1)),
+                    unique_dst_ports=int(feats_dict.get("unique_dst_ports", 1)),
+                    syn_ack_ratio=float(feats_dict.get("syn_ack_ratio", 0.0)),
+                    avg_packet_size=float(feats_dict.get("avg_packet_size", 0.0)),
+                    dns_query_count=int(feats_dict.get("dns_query_count", 0)),
+                    max_dns_entropy=float(feats_dict.get("max_dns_entropy", 0.0)),
+                )
+
                 # 1. Evaluación Determinista (ML + Reglas)
                 t0 = time.perf_counter()
-                det_report = asyncio.run(
-                    triage_single_alert(alert_row=chosen_alert, deps=deps, use_llm=False)
+                rules_hit = _eval_rules(fw)
+                top_rule = rules_hit[0] if rules_hit else None
+                det_report = _TriageReport(
+                    alert_id=chosen_alert.get("id"),
+                    severity=top_rule.severity if top_rule else "MEDIUM",
+                    mitre_technique=top_rule.mitre_id if top_rule else "Anomalía Estadística (Isolation Forest)",
+                    summary=top_rule.description if top_rule else f"Score ML {chosen_alert.get('anomaly_score')} por debajo del umbral.",
+                    recommended_action="BLOCK_IP" if (top_rule and top_rule.severity in {"HIGH", "CRITICAL"}) else "MONITOR_ONLY",
+                    rationale="Evaluación determinista sin tokens LLM sobre las 8 métricas de ventana.",
                 )
                 det_ms = round((time.perf_counter() - t0) * 1000, 1)
 
@@ -796,9 +822,28 @@ def render_dashboard() -> None:
                 if ollama_online:
                     t1 = time.perf_counter()
                     try:
-                        llm_report = asyncio.run(
-                            triage_single_alert(alert_row=chosen_alert, deps=deps, use_llm=True)
-                        )
+                        ag = getattr(_triage_mod, "triage_agent", None)
+                        if ag is not None and hasattr(ag, "run"):
+                            res_ag = asyncio.run(
+                                ag.run(
+                                    f"Analiza esta alerta de red y devuelve el diagnóstico: {json.dumps(chosen_alert, default=str)}",
+                                    deps=deps,
+                                )
+                            )
+                            out = getattr(res_ag, "output", res_ag)
+                            if isinstance(out, _TriageReport):
+                                llm_report = out
+                            else:
+                                llm_report = _TriageReport(
+                                    alert_id=chosen_alert.get("id"),
+                                    severity=det_report.severity,
+                                    mitre_technique=det_report.mitre_technique,
+                                    summary=str(out),
+                                    recommended_action=det_report.recommended_action,
+                                    rationale="Respuesta generada por el agente Ollama local.",
+                                )
+                        else:
+                            llm_err = "triage_agent no expuesto en src.agents.triage_agent"
                         llm_ms = round((time.perf_counter() - t1) * 1000, 1)
                     except Exception as exc:
                         llm_err = str(exc)
