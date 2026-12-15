@@ -41,3 +41,19 @@ Thumbs.db
 !.vscode/settings.json
 !.vscode/extensions.json
 .idea/
+*.key
+*.pem
+config/rbac_users.json
+data/*.db*
+docs/specs/
+# Entornos y cache Python
+# Secretos, credenciales RBAC y configuracion local
+# Bases de datos operativas, capturas PCAP e informes generados
+data/*.db
+data/*.db-wal
+data/*.db-shm
+data/*.sqlite*
+*.pcap
+*.pcapng
+reports/*.pdf
+!docs/Aegis_Local_SOC_Arquitectura_y_Guia.pdf
