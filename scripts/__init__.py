@@ -1,0 +1,1 @@
+"""Scripts operativos de simulación Purple Team y generación de informes ENS."""

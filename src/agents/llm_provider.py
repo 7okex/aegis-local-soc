@@ -95,3 +95,63 @@ def get_ollama_model(
         provider=provider,
         settings=ModelSettings(temperature=temperature),
     )
+
+def load_llm_settings(settings_path: str = "config/settings.yaml") -> dict:
+    """Lee la sección `llm` desde config/settings.yaml si existe."""
+    import yaml
+    from pathlib import Path
+
+    path = Path(settings_path)
+    if not path.exists():
+        return {}
+    with path.open("r", encoding="utf-8") as f:
+        data = yaml.safe_load(f) or {}
+    return data.get("llm", {})
+
+
+def get_active_provider_name(settings_path: str = "config/settings.yaml") -> str:
+    """Devuelve el motor activo: ollama | vllm | enterprise_api | heuristic."""
+    import os
+
+    cfg = load_llm_settings(settings_path)
+    return os.getenv("SOC_LLM_PROVIDER", cfg.get("provider", "ollama")).strip().lower()
+
+
+def get_llm_model(settings_path: str = "config/settings.yaml"):
+    """Construye el modelo PydanticAI compatible para Ollama, vLLM o API empresarial."""
+    import os
+    from pydantic_ai.models.openai import OpenAIChatModel
+    from pydantic_ai.providers.openai import OpenAIProvider
+
+    cfg = load_llm_settings(settings_path)
+    provider = get_active_provider_name(settings_path)
+
+    if provider == "vllm":
+        return OpenAIChatModel(
+            model_name=os.getenv("SOC_VLLM_MODEL", cfg.get("vllm_model", "Qwen/Qwen2.5-7B-Instruct")),
+            provider=OpenAIProvider(
+                base_url=os.getenv("SOC_VLLM_BASE_URL", cfg.get("vllm_base_url", "http://127.0.0.1:8000/v1")),
+                api_key=os.getenv("SOC_VLLM_API_KEY", "vllm-local-token"),
+            ),
+        )
+
+    if provider == "enterprise_api":
+        key_var = cfg.get("api_key_env_var", "SOC_LLM_API_KEY")
+        api_key = os.getenv(key_var, "").strip()
+        if not api_key:
+            raise RuntimeError(f"Modo 'enterprise_api' activo pero falta la variable {key_var}.")
+        return OpenAIChatModel(
+            model_name=os.getenv("SOC_ENTERPRISE_MODEL", cfg.get("enterprise_model", "glm-4.6")),
+            provider=OpenAIProvider(
+                base_url=os.getenv("SOC_ENTERPRISE_BASE_URL", cfg.get("enterprise_base_url", "https://api.z.ai/api/paas/v4")),
+                api_key=api_key,
+            ),
+        )
+
+    return OpenAIChatModel(
+        model_name=os.getenv("SOC_OLLAMA_MODEL", cfg.get("ollama_model", "qwen2.5:7b")),
+        provider=OpenAIProvider(
+            base_url=os.getenv("SOC_OLLAMA_BASE_URL", cfg.get("ollama_base_url", "http://127.0.0.1:11434/v1")),
+            api_key="ollama-local",
+        ),
+    )

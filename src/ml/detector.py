@@ -1,8 +1,9 @@
-"""Detector de anomalías basado en IsolationForest y persistencia en SQLite."""
+"""Detector híbrido de anomalías: IsolationForest + Reglas Deterministas MITRE ATT&CK."""
 
 from __future__ import annotations
 
 import argparse
+import json
 from pathlib import Path
 
 import joblib
@@ -12,13 +13,14 @@ from sklearn.preprocessing import StandardScaler
 
 from src.db.database import init_db, insert_alert
 from src.db.models import AlertRecord, FlowWindow
+from src.ml.rules_engine import combine_hybrid_score, evaluate_rules
 from src.ml.trainer import DEFAULT_CONFIG_PATH, load_settings
 from src.sensor.feature_extractor import extract_flow_windows
 from src.sensor.pcap_reader import read_pcap
 
 
 class AnomalyDetector:
-    """Evalúa ventanas FlowWindow con IsolationForest y registra alertas en SQLite."""
+    """Evalúa ventanas FlowWindow con IsolationForest + reglas MITRE y registra alertas en SQLite."""
 
     def __init__(self, config_path: str | Path = DEFAULT_CONFIG_PATH) -> None:
         settings = load_settings(config_path)
@@ -55,14 +57,21 @@ class AnomalyDetector:
         scored: list[tuple[FlowWindow, float]],
         persist: bool,
     ) -> list[AlertRecord]:
-        """Filtra las ventanas anómalas y opcionalmente las persiste en SQLite."""
+        """Filtra las ventanas anómalas (ML o reglas MITRE) y las persiste en SQLite."""
         if persist:
             init_db(self.db_path)
 
         alerts: list[AlertRecord] = []
         for window, score in scored:
-            if score < self.anomaly_threshold:
-                alert = AlertRecord.from_flow_window(window, anomaly_score=score)
+            matched_rules = evaluate_rules(window)
+            hybrid_score = combine_hybrid_score(score, matched_rules)
+
+            if score < self.anomaly_threshold or matched_rules:
+                alert = AlertRecord.from_flow_window(window, anomaly_score=hybrid_score)
+                if matched_rules:
+                    payload = json.loads(alert.features_json)
+                    payload["matched_rules"] = [m.to_dict() for m in matched_rules]
+                    alert.features_json = json.dumps(payload, ensure_ascii=False)
                 if persist:
                     alert.id = insert_alert(alert, db_path=self.db_path)
                 alerts.append(alert)
@@ -73,7 +82,7 @@ class AnomalyDetector:
         windows: list[FlowWindow],
         persist: bool = True,
     ) -> list[AlertRecord]:
-        """Filtra ventanas por debajo de `anomaly_threshold` y las inserta en `alerts`."""
+        """Filtra ventanas anómalas por umbral ML o firma MITRE y las inserta en `alerts`."""
         scored = self.score_windows(windows)
         return self._collect_and_persist_alerts(scored, persist=persist)
 
@@ -82,7 +91,7 @@ class AnomalyDetector:
         pcap_path: str | Path,
         persist: bool = True,
     ) -> tuple[list[tuple[FlowWindow, float]], list[AlertRecord]]:
-        """Ejecuta el pipeline completo PCAP -> FlowWindow -> IsolationForest -> SQLite."""
+        """Ejecuta el pipeline completo PCAP -> FlowWindow -> Híbrido ML/Reglas -> SQLite."""
         packets = read_pcap(pcap_path)
         windows = extract_flow_windows(packets, window_seconds=self.window_seconds)
         scored = self.score_windows(windows)
@@ -103,7 +112,7 @@ def detect_pcap(
 
 def _parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(
-        description="Evalúa un archivo PCAP con IsolationForest y guarda anomalías en SQLite."
+        description="Evalúa un archivo PCAP con detector híbrido ML + MITRE y guarda alertas en SQLite."
     )
     parser.add_argument(
         "--pcap",
@@ -135,12 +144,14 @@ if __name__ == "__main__":
         f"(umbral={detector.anomaly_threshold}):"
     )
     for window, score in scored_windows:
-        flag = "ANOMALY" if score < detector.anomaly_threshold else "NORMAL "
+        rules = evaluate_rules(window)
+        flag = "ANOMALY" if (score < detector.anomaly_threshold or rules) else "NORMAL "
+        rule_tag = f" rules={[r.rule_id for r in rules]}" if rules else ""
         print(
             f"  [{flag}] {window.window_start}..{window.window_end} "
             f"src={window.src_ip:<15} score={score:+.6f} "
             f"pkts={window.packet_count:<4} ports={window.unique_dst_ports:<3} "
-            f"syn_ack={window.syn_ack_ratio:<7.3f} dns_ent={window.max_dns_entropy:.3f}"
+            f"syn_ack={window.syn_ack_ratio:<7.3f} dns_ent={window.max_dns_entropy:.3f}{rule_tag}"
         )
     print(f"[OK] Alertas generadas: {len(detected_alerts)}")
     for alert in detected_alerts:

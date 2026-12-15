@@ -13,8 +13,8 @@ from typing import Iterable
 
 from src.db.models import AlertRecord
 from src.ml.detector import AnomalyDetector
-from src.ml.trainer import DEFAULT_CONFIG_PATH, load_settings
-from src.sensor.feature_extractor import extract_flow_windows
+from src.ml.trainer import DEFAULT_CONFIG_PATH, TrainingResult, load_settings, train_isolation_forest
+from src.sensor.feature_extractor import extract_flow_windows, is_noise_packet
 from src.sensor.pcap_reader import PacketRecord
 
 _TSHARK_FIELDS: tuple[str, ...] = (
@@ -220,7 +220,7 @@ def run_live_capture(
         assert proc.stdout is not None
         for line in proc.stdout:
             record = parse_tshark_line(line)
-            if record is None:
+            if record is None or is_noise_packet(record):
                 continue
 
             bucket_ts = float(math.floor(record.timestamp / window_seconds) * window_seconds)
@@ -270,6 +270,89 @@ def run_live_capture(
     return total_windows, all_alerts
 
 
+def record_baseline(
+    duration_seconds: int,
+    config_path: str | Path = DEFAULT_CONFIG_PATH,
+    interface: str | None = None,
+) -> TrainingResult:
+    """Captura tráfico real limpio durante N segundos y reentrena IsolationForest."""
+    if duration_seconds <= 0:
+        raise ValueError("duration_seconds debe ser un entero positivo.")
+
+    tshark_bin = ensure_tshark_available()
+    settings = load_settings(config_path)
+    net_cfg = settings.get("network", {})
+    target_interface = interface or str(net_cfg.get("interface", "eth0"))
+    window_seconds = int(net_cfg.get("window_seconds", 10))
+
+    cmd = build_tshark_command(
+        interface=target_interface,
+        tshark_bin=tshark_bin,
+        duration_seconds=duration_seconds,
+    )
+    print(
+        f"[OK] Grabando baseline real durante {duration_seconds}s en '{target_interface}' "
+        "(ignorando broadcast/multicast/link-local). Pulsa Ctrl+C para finalizar antes."
+    )
+
+    proc = subprocess.Popen(
+        cmd,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        bufsize=1,
+    )
+
+    captured_packets: list[PacketRecord] = []
+    try:
+        assert proc.stdout is not None
+        for line in proc.stdout:
+            record = parse_tshark_line(line)
+            if record is None or is_noise_packet(record):
+                continue
+            captured_packets.append(record)
+        proc.wait()
+        if proc.returncode not in (0, None):
+            stderr_text = proc.stderr.read().strip() if proc.stderr else ""
+            if stderr_text:
+                print(f"[AVISO] tshark finalizó con código {proc.returncode}: {stderr_text}")
+    except KeyboardInterrupt:
+        print("\n[INFO] Ctrl+C recibido. Procesando tráfico capturado hasta el momento...")
+        if proc.poll() is None:
+            proc.terminate()
+            try:
+                proc.wait(timeout=3)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+                proc.wait()
+    finally:
+        if proc.stdout:
+            proc.stdout.close()
+        if proc.stderr:
+            proc.stderr.close()
+
+    windows = extract_flow_windows(captured_packets, window_seconds=window_seconds)
+    if not windows:
+        raise RuntimeError(
+            "No se capturó tráfico unicast válido para construir ventanas de baseline. "
+            "Verifica la interfaz configurada y los permisos de captura."
+        )
+
+    result = train_isolation_forest(
+        config_path=config_path,
+        benign_windows=windows,
+    )
+    print(
+        f"[OK] Baseline reentrenado con {len(captured_packets)} paquetes unicast "
+        f"({len(windows)} ventanas reales + sintético, total={result.n_samples} muestras)."
+    )
+    print(f"     Modelo: {result.model_path}")
+    print(f"     Scaler: {result.scaler_path}")
+    return result
+
+
 def _parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(
         description="Sensor de red en tiempo real con tshark -T fields e IsolationForest."
@@ -283,6 +366,13 @@ def _parse_args() -> argparse.Namespace:
         help="Duración máxima de captura en segundos (opcional)",
     )
     parser.add_argument(
+        "--record-baseline",
+        type=int,
+        default=None,
+        metavar="SEGUNDOS",
+        help="Graba tráfico benigno real durante N segundos y reentrena IsolationForest",
+    )
+    parser.add_argument(
         "--no-persist",
         action="store_true",
         help="Evalúa ventanas sin insertar alertas en SQLite",
@@ -293,12 +383,19 @@ def _parse_args() -> argparse.Namespace:
 if __name__ == "__main__":
     args = _parse_args()
     try:
-        run_live_capture(
-            config_path=args.config,
-            interface=args.interface,
-            duration_seconds=args.duration,
-            persist=not args.no_persist,
-        )
-    except TsharkNotFoundError as exc:
+        if args.record_baseline is not None:
+            record_baseline(
+                duration_seconds=args.record_baseline,
+                config_path=args.config,
+                interface=args.interface,
+            )
+        else:
+            run_live_capture(
+                config_path=args.config,
+                interface=args.interface,
+                duration_seconds=args.duration,
+                persist=not args.no_persist,
+            )
+    except (TsharkNotFoundError, RuntimeError, ValueError) as exc:
         print(f"[ERROR] {exc}", file=sys.stderr)
         sys.exit(1)
