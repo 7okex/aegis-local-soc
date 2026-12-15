@@ -1,4 +1,4 @@
-﻿"""Consola Ejecutiva Local Agentic SOC — Arquitectura MSSP & Conformidad ENS (RD 311/2022)."""
+﻿"""Consola Ejecutiva Local Agentic SOC — Arquitectura MSSP Multi-Tenant & ENS (RD 311/2022)."""
 
 from __future__ import annotations
 
@@ -6,27 +6,30 @@ import asyncio
 import html
 import json
 import os
+import re
 import shutil
 import subprocess
 import tempfile
+import time
 import urllib.request
 from pathlib import Path
 
 import pandas as pd
 import streamlit as st
 
+import src.sensor.pcap_reader as _pcap_mod
 from scripts.export_incident_report import build_ens_markdown_report, build_ens_pdf_bytes
-from scripts.purple_team_sim import run_purple_team_replay
+from scripts.generate_demo_pcap import build_demo_pcap
 from src.agents.assistant_agent import ask_assistant
 from src.agents.autonomous_worker import process_pending_alerts
 from src.agents.hunter_agent import run_threat_hunt
 from src.agents.llm_provider import (
     DEFAULT_CONFIG_PATH,
-    get_active_provider_name,
     load_soc_dependencies,
     load_soc_settings,
 )
 from src.agents.tools import SOCDependencies
+from src.agents.triage_agent import triage_single_alert
 from src.db.database import (
     DEFAULT_DB_PATH,
     fetch_alerts,
@@ -39,32 +42,25 @@ from src.db.models import AlertRecord
 from src.ml.detector import AnomalyDetector
 from src.ml.rules_engine import combine_hybrid_score, evaluate_rules
 from src.sensor.feature_extractor import extract_flow_windows
+
 try:
     from src.sensor.live_capture import parse_tshark_line
 except ImportError:
     parse_tshark_line = None  # type: ignore[assignment]
-import src.sensor.pcap_reader as _pcap_mod
 
-
-def _load_pcap_compat(path: str) -> list[dict]:
-    for fn_name in ("read_pcap_packets", "read_pcap", "load_pcap", "parse_pcap"):
-        fn = getattr(_pcap_mod, fn_name, None)
-        if callable(fn):
-            return list(fn(path))
-    raise AttributeError("No se encontró función lectora en src.sensor.pcap_reader")
 
 MITRE_PLAIN_ES: dict[str, tuple[str, str]] = {
     "T1046": (
         "Escaneo de Puertos y Servicios (Reconocimiento)",
-        "Un host está sondeando múltiples puertos TCP en busca de servicios expuestos.",
+        "Sondeo secuencial de puertos TCP para descubrir servicios vulnerables expuestos.",
     ),
     "T1110": (
         "Intento de Fuerza Bruta (Acceso a Credenciales)",
-        "Ráfaga concentrada de paquetes hacia un puerto de autenticación.",
+        "Ráfaga concentrada de conexiones hacia servicios de autenticación.",
     ),
     "T1071.004": (
         "Túnel DNS / Dominios DGA (Comando y Control)",
-        "Consultas DNS con subdominios de alta entropía típicos de malware C2.",
+        "Consultas DNS con subdominios de alta entropía de Shannon característicos de malware C2.",
     ),
     "T1048": (
         "Exfiltración de Datos Saliente",
@@ -125,6 +121,14 @@ def apply_human_decision(
     return f"Acción #{action_id} marcada como {final_state} (modo SIMULATED)."
 
 
+def _tenant_db_path(site_id: str, default_site: str, default_db: str) -> str:
+    """Asigna una base de datos SQLite aislada por cada cliente/sede."""
+    if site_id == default_site:
+        return default_db
+    slug = re.sub(r"[^a-zA-Z0-9_-]+", "_", site_id.strip()).strip("_").lower() or "tenant"
+    return f"data/soc_{slug}.db"
+
+
 @st.cache_data(ttl=12)
 def probe_ollama_status(base_url: str = "http://127.0.0.1:11434") -> tuple[bool, list[str]]:
     """Comprueba en <1s si el servidor local Ollama está activo y qué modelos tiene cargados."""
@@ -149,7 +153,15 @@ def _find_tshark_binary() -> str | None:
     return None
 
 
-def _ingest_packets_into_soc(
+def _load_pcap_compat(path: str) -> list[dict]:
+    for fn_name in ("read_pcap_packets", "read_pcap", "load_pcap", "parse_pcap"):
+        fn = getattr(_pcap_mod, fn_name, None)
+        if callable(fn):
+            return list(fn(path))
+    raise AttributeError("No se encontró función lectora en src.sensor.pcap_reader")
+
+
+def _ingest_packets_blind_pipeline(
     packets: list[dict],
     db_path: str,
     config_path: str,
@@ -157,7 +169,7 @@ def _ingest_packets_into_soc(
     deps: SOCDependencies,
     use_llm: bool,
 ) -> dict[str, int]:
-    """Ejecuta el pipeline completo (Ventanas 10s -> ML + Reglas MITRE -> Triaje IA) sobre paquetes."""
+    """Pipeline real sin etiquetas previas: Paquetes -> 8 Features -> ML + Reglas -> Agentes."""
     windows = extract_flow_windows(packets, window_seconds=10)
     if not windows:
         return {"windows": 0, "alerts": 0, "triaged": 0}
@@ -178,6 +190,7 @@ def _ingest_packets_into_soc(
         if hybrid_score < -0.05 or matched:
             alert = AlertRecord.from_flow_window(win, anomaly_score=hybrid_score)
             payload = json.loads(alert.features_json)
+            payload["ml_raw_score"] = round(float(raw_score), 5)
             payload["matched_rules"] = [m.to_dict() for m in matched]
             payload["data_origin"] = source_tag
             alert.features_json = json.dumps(payload, ensure_ascii=False)
@@ -231,10 +244,10 @@ def _detect_origin_label(features_json: str | None) -> tuple[str, str]:
         data = json.loads(features_json or "{}")
     except json.JSONDecodeError:
         data = {}
-    origin = str(data.get("data_origin") or data.get("simulation_tag") or "SIMULACIÓN TEST")
+    origin = str(data.get("data_origin") or data.get("simulation_tag") or "PCAP DEMO")
     if "REAL" in origin.upper() or "WIRESHARK" in origin.upper() or "TSHARK" in origin.upper():
-        return ("RED REAL", "#0EA5E9")
-    return ("SIMULACIÓN TEST", "#64748B")
+        return ("RED REAL", "#38BDF8")
+    return ("TRÁFICO DEMO", "#94A3B8")
 
 
 def _translate_mitre(mitre_raw: str | None) -> tuple[str, str]:
@@ -252,20 +265,20 @@ def _translate_mitre(mitre_raw: str | None) -> tuple[str, str]:
 def _severity_pill(severity: str | None) -> str:
     sev = (severity or "MEDIUM").upper()
     palette = {
-        "CRITICAL": ("rgba(239,68,68,0.16)", "#FCA5A5", "#EF4444", "CRÍTICO"),
-        "HIGH": ("rgba(249,115,22,0.16)", "#FDBA74", "#F97316", "ALTO"),
-        "MEDIUM": ("rgba(234,179,8,0.16)", "#FDE047", "#EAB308", "MEDIO"),
-        "LOW": ("rgba(14,165,233,0.16)", "#7DD3FC", "#0EA5E9", "BAJO"),
+        "CRITICAL": ("rgba(239,68,68,0.14)", "#FCA5A5", "#EF4444", "CRÍTICO"),
+        "HIGH": ("rgba(249,115,22,0.14)", "#FDBA74", "#F97316", "ALTO"),
+        "MEDIUM": ("rgba(234,179,8,0.14)", "#FDE047", "#EAB308", "MEDIO"),
+        "LOW": ("rgba(56,189,248,0.14)", "#7DD3FC", "#38BDF8", "BAJO"),
     }
-    bg, fg, border, label = palette.get(sev, ("rgba(148,163,184,0.16)", "#CBD5E1", "#64748B", sev))
+    bg, fg, border, label = palette.get(sev, ("rgba(148,163,184,0.14)", "#CBD5E1", "#64748B", sev))
     return (
         f'<span style="background:{bg};color:{fg};border:1px solid {border};'
-        f'padding:2px 10px;border-radius:6px;font-size:0.72rem;font-weight:700;'
-        f'letter-spacing:0.06em;">{label}</span>'
+        f'padding:2px 9px;border-radius:5px;font-size:0.71rem;font-weight:600;'
+        f'letter-spacing:0.05em;">{label}</span>'
     )
 
 
-def _inject_enterprise_css() -> None:
+def _inject_minimal_css() -> None:
     st.markdown(
         """
         <style>
@@ -277,98 +290,91 @@ def _inject_enterprise_css() -> None:
             font-family: "JetBrains Mono", "Cascadia Code", "Consolas", monospace !important;
         }
         .block-container {
-            padding-top: 1.2rem;
+            padding-top: 1.1rem;
             padding-bottom: 2.5rem;
-            max-width: 1400px;
+            max-width: 1380px;
         }
-        /* Barra de estado corporativa */
-        .enterprise-header {
-            background: #121826;
-            border: 1px solid #232D42;
-            border-radius: 12px;
-            padding: 1.15rem 1.4rem;
-            margin-bottom: 1.1rem;
-        }
-        .header-row {
+        /* Cabecera limpia estilo Apple / Entra ID */
+        .top-bar {
             display: flex;
             flex-wrap: wrap;
             justify-content: space-between;
             align-items: center;
             gap: 0.75rem;
+            padding-bottom: 0.9rem;
+            margin-bottom: 1.1rem;
+            border-bottom: 1px solid #1E293B;
         }
-        .header-title {
-            font-size: 1.35rem;
+        .top-title {
+            font-size: 1.4rem;
             font-weight: 700;
             color: #F8FAFC;
             margin: 0;
         }
-        .header-subtitle {
-            font-size: 0.84rem;
+        .top-sub {
+            font-size: 0.82rem;
             color: #94A3B8;
             margin-top: 2px;
         }
-        .status-strip {
+        .pill-row {
             display: flex;
             flex-wrap: wrap;
-            gap: 0.5rem;
-            margin-top: 0.85rem;
-            padding-top: 0.75rem;
-            border-top: 1px solid #1E2638;
+            gap: 0.45rem;
         }
-        .status-chip {
-            background: #0B0F17;
-            border: 1px solid #232D42;
+        .clean-pill {
+            background: #111827;
+            border: 1px solid #263147;
             color: #CBD5E1;
             padding: 4px 10px;
             border-radius: 6px;
-            font-size: 0.76rem;
+            font-size: 0.75rem;
             font-weight: 500;
         }
-        .chip-ok {
-            border-color: rgba(16, 185, 129, 0.45);
+        .pill-green {
+            border-color: rgba(16, 185, 129, 0.4);
             color: #6EE7B7;
         }
-        .chip-warn {
-            border-color: rgba(245, 158, 11, 0.45);
+        .pill-amber {
+            border-color: rgba(245, 158, 11, 0.4);
             color: #FCD34D;
         }
-        /* Grid KPI limpio tipo Entra / Apple */
+        /* KPI Grid minimalista */
         .metric-grid {
             display: grid;
-            grid-template-columns: repeat(auto-fit, minmax(220px, 1fr));
+            grid-template-columns: repeat(auto-fit, minmax(215px, 1fr));
             gap: 0.85rem;
             margin-bottom: 1.25rem;
         }
         .metric-box {
-            background: #121826;
-            border: 1px solid #232D42;
+            background: #111827;
+            border: 1px solid #1F2937;
             border-radius: 10px;
-            padding: 0.95rem 1.15rem;
+            padding: 0.9rem 1.1rem;
         }
         .metric-title {
-            font-size: 0.75rem;
+            font-size: 0.73rem;
             font-weight: 600;
             text-transform: uppercase;
             letter-spacing: 0.05em;
             color: #94A3B8;
         }
         .metric-num {
-            font-size: 1.75rem;
+            font-size: 1.7rem;
             font-weight: 700;
             color: #F8FAFC;
-            margin: 0.25rem 0;
+            margin: 0.2rem 0;
         }
         .metric-foot {
-            font-size: 0.76rem;
+            font-size: 0.75rem;
             color: #64748B;
         }
-        /* Tarjetas de decisión */
+        /* Tarjetas de incidentes */
         .incident-panel {
-            background: #121826;
-            border: 1px solid #232D42;
+            background: #111827;
+            border: 1px solid #1F2937;
             border-radius: 10px;
-            padding: 1rem 1.2rem;
-            margin-bottom: 0.55rem;
+            padding: 0.95rem 1.15rem;
+            margin-bottom: 0.5rem;
         }
         .incident-top {
             display: flex;
@@ -376,20 +382,20 @@ def _inject_enterprise_css() -> None:
             justify-content: space-between;
             align-items: center;
             gap: 0.5rem;
-            margin-bottom: 0.4rem;
+            margin-bottom: 0.35rem;
         }
         .incident-name {
-            font-size: 1rem;
+            font-size: 0.98rem;
             font-weight: 600;
             color: #F8FAFC;
         }
         .incident-sub {
-            font-size: 0.82rem;
+            font-size: 0.8rem;
             color: #94A3B8;
-            margin-bottom: 0.4rem;
+            margin-bottom: 0.35rem;
         }
         .incident-body {
-            font-size: 0.88rem;
+            font-size: 0.86rem;
             color: #CBD5E1;
             line-height: 1.45;
         }
@@ -400,13 +406,13 @@ def _inject_enterprise_css() -> None:
 
 
 def render_dashboard() -> None:
-    """Renderiza la consola ejecutiva y responsiva de Streamlit."""
+    """Renderiza la consola ejecutiva y multi-tenant."""
     st.set_page_config(
-        page_title="Local Agentic SOC · Consola de Seguridad",
+        page_title="Local Agentic SOC · Consola de Operaciones",
         layout="wide",
         initial_sidebar_state="expanded",
     )
-    _inject_enterprise_css()
+    _inject_minimal_css()
 
     cfg = load_soc_settings(DEFAULT_CONFIG_PATH) if Path(DEFAULT_CONFIG_PATH).is_file() else {}
     default_db = str(cfg.get("database", {}).get("db_path", DEFAULT_DB_PATH))
@@ -417,70 +423,74 @@ def render_dashboard() -> None:
 
     ollama_online, installed_models = probe_ollama_status(ollama_url)
 
-    # --- SIDEBAR: NAVEGACIÓN Y GOBIERNO ---
+    if "custom_tenants" not in st.session_state:
+        st.session_state["custom_tenants"] = [
+            default_site,
+            "Sede-Madrid-Central",
+            "Planta-Industrial-Bcn",
+        ]
+
+    # --- BARRA LATERAL: NAVEGACIÓN Y AISLAMIENTO REAL POR CLIENTE ---
     with st.sidebar:
         st.markdown("### LOCAL AGENTIC SOC")
-        st.caption("Plataforma MSSP · ENS RD 311/2022")
+        st.caption("Arquitectura SIEM · SOC · SOAR")
 
         nav_section = st.radio(
-            "Navegación",
+            "Secciones",
             options=[
-                "1. Resumen y Red Real",
+                "1. Arquitectura y Red Real",
                 "2. Centro de Aprobaciones",
-                "3. Investigación Forense",
-                "4. Registro de Eventos",
-                "5. Informe ENS y Asistente",
+                "3. Comparativa ML vs. LLM",
+                "4. Investigación Forense",
+                "5. Registro y Auditoría ENS",
             ],
             label_visibility="collapsed",
         )
 
         st.divider()
         site_id = st.selectbox(
-            "Entidad / Sede Auditada",
-            options=[default_site, "Sede-Madrid-Central", "Planta-Industrial-Bcn"],
+            "Entidad / Cliente (BD Aislada)",
+            options=st.session_state["custom_tenants"],
             index=0,
         )
+        db_path = _tenant_db_path(site_id, default_site, default_db)
+        st.caption(f"Almacén activo: `{db_path}`")
 
-        engine_choices = [
-            "auto",
-            "heuristic",
-            "ollama",
-            "vllm",
-            "enterprise_api",
-        ]
+        with st.expander("Dar de alta nuevo cliente", expanded=False):
+            new_client = st.text_input("Nombre de entidad", placeholder="Ej. Hospital-Norte")
+            if st.button("Crear entorno aislado", width="stretch") and new_client.strip():
+                clean_name = new_client.strip()
+                if clean_name not in st.session_state["custom_tenants"]:
+                    st.session_state["custom_tenants"].append(clean_name)
+                new_db = _tenant_db_path(clean_name, default_site, default_db)
+                init_db(new_db)
+                st.rerun()
+
+        st.divider()
+        engine_choices = ["auto", "heuristic", "ollama", "vllm", "enterprise_api"]
         engine_labels = {
-            "auto": f"Automático ({'Ollama ' + configured_model if ollama_online else 'Determinista 0 ms'})",
-            "heuristic": "Motor Determinista (Instantáneo · 0,00 €)",
+            "auto": f"Automático ({'Ollama ' + configured_model if ollama_online else 'Determinista'})",
+            "heuristic": "Determinista (ML + Reglas · 0 ms)",
             "ollama": f"Ollama Local ({configured_model} · {'ONLINE' if ollama_online else 'OFFLINE'})",
-            "vllm": "vLLM On-Premise (Servidor Local)",
-            "enterprise_api": "API Empresarial Externa (De pago)",
+            "vllm": "vLLM On-Premise",
+            "enterprise_api": "API Externa (De pago)",
         }
         selected_mode = st.selectbox(
-            "Motor de Inferencia",
+            "Motor de Clasificación",
             options=engine_choices,
             index=0,
             format_func=lambda k: engine_labels.get(k, k),
         )
 
-        if selected_mode == "auto":
-            effective_provider = "ollama" if ollama_online else "heuristic"
-        else:
-            effective_provider = selected_mode
-
+        effective_provider = (
+            ("ollama" if ollama_online else "heuristic")
+            if selected_mode == "auto"
+            else selected_mode
+        )
         os.environ["SOC_LLM_PROVIDER"] = effective_provider
 
-        if effective_provider == "ollama" and not ollama_online:
-            st.warning("Ollama está cerrado en tu PC. Usa modo Automático o Determinista para evitar esperas.")
-        elif effective_provider == "enterprise_api":
-            st.warning("API externa seleccionada: requiere clave en .env y puede tener coste.")
-        else:
-            st.caption("Coste operativo actual: 0,00 EUR (Ejecución local)")
-
-        with st.expander("Parámetros Técnicos", expanded=False):
-            db_path = st.text_input("Ruta SQLite", value=default_db)
-            st.caption(f"Firewall SOAR: {enforcement_mode}")
-            if installed_models:
-                st.caption("Modelos Ollama detectados: " + ", ".join(installed_models))
+        if installed_models:
+            st.caption("Modelos Ollama locales: " + ", ".join(installed_models))
 
     init_db(db_path)
     base_deps = (
@@ -499,42 +509,34 @@ def render_dashboard() -> None:
     alerts_all = fetch_alerts(db_path=db_path, status=None, limit=250)
     alerts_by_id = {int(a["id"]): a for a in alerts_all if a.get("id") is not None}
 
-    # --- CABECERA CORPORATIVA CON TELEMETRÍA REAL ---
-    if effective_provider == "ollama" and ollama_online:
-        ai_chip = f'<span class="status-chip chip-ok">IA ACTIVA: Ollama ({html.escape(configured_model)})</span>'
-    elif effective_provider == "heuristic":
-        ai_chip = '<span class="status-chip chip-ok">IA ACTIVA: Motor Determinista MITRE (0 ms)</span>'
-    else:
-        ai_chip = f'<span class="status-chip chip-warn">MOTOR: {html.escape(effective_provider.upper())}</span>'
-
-    cost_chip = (
-        '<span class="status-chip chip-warn">COSTE: API Externa</span>'
-        if effective_provider == "enterprise_api"
-        else '<span class="status-chip chip-ok">COSTE: 0,00 EUR · 100% Local</span>'
+    # --- CABECERA MINIMALISTA (SIN CAJAS RECARGADAS) ---
+    ai_label = (
+        f"IA: Ollama ({configured_model})"
+        if effective_provider == "ollama" and ollama_online
+        else f"IA: {effective_provider.upper()}"
     )
-    fw_chip = f'<span class="status-chip">FIREWALL: {html.escape(enforcement_mode)} (Sin cambios reales)</span>'
-    pending_chip = (
-        f'<span class="status-chip chip-warn">ACCIÓN REQUERIDA: {kpis["pending_actions"]} pendiente(s)</span>'
+    cost_class = "pill-amber" if effective_provider == "enterprise_api" else "pill-green"
+    cost_label = "Coste: API Externa" if effective_provider == "enterprise_api" else "Coste: 0,00 EUR · Local"
+    pending_class = "pill-amber" if int(kpis["pending_actions"]) > 0 else "pill-green"
+    pending_label = (
+        f"{kpis['pending_actions']} acción(es) pendiente(s)"
         if int(kpis["pending_actions"]) > 0
-        else '<span class="status-chip chip-ok">ESTADO RED: Sin bloqueos pendientes</span>'
+        else "Sin bloqueos pendientes"
     )
 
     st.markdown(
         f"""
-        <div class="enterprise-header">
-            <div class="header-row">
-                <div>
-                    <div class="header-title">Centro de Operaciones Autónomo — {html.escape(site_id)}</div>
-                    <div class="header-subtitle">
-                        Detección Híbrida (Isolation Forest + MITRE ATT&amp;CK) · Supervisión Human-in-the-Loop · ENS RD 311/2022
-                    </div>
+        <div class="top-bar">
+            <div>
+                <div class="top-title">{html.escape(site_id)}</div>
+                <div class="top-sub">
+                    SIEM (Captura y Ventanas 10s) &rarr; SOC (Isolation Forest + Agentes) &rarr; SOAR ({html.escape(enforcement_mode)})
                 </div>
             </div>
-            <div class="status-strip">
-                {ai_chip}
-                {cost_chip}
-                {fw_chip}
-                {pending_chip}
+            <div class="pill-row">
+                <span class="clean-pill pill-green">{html.escape(ai_label)}</span>
+                <span class="clean-pill {cost_class}">{cost_label}</span>
+                <span class="clean-pill {pending_class}">{pending_label}</span>
             </div>
         </div>
         """,
@@ -546,24 +548,24 @@ def render_dashboard() -> None:
         f"""
         <div class="metric-grid">
             <div class="metric-box">
-                <div class="metric-title">Eventos Detectados</div>
+                <div class="metric-title">Ventanas Anómalas</div>
                 <div class="metric-num">{kpis["total_alerts"]}</div>
-                <div class="metric-foot">Ventanas anómalas registradas en SQLite</div>
+                <div class="metric-foot">Detectadas en {html.escape(site_id)}</div>
             </div>
             <div class="metric-box">
                 <div class="metric-title">Severidad Alta / Crítica</div>
                 <div class="metric-num">{kpis["high_critical"]}</div>
-                <div class="metric-foot">Incidentes priorizados por el triaje</div>
+                <div class="metric-foot">Clasificadas por riesgo operativo</div>
             </div>
             <div class="metric-box">
-                <div class="metric-title">Automatización Tier-1</div>
+                <div class="metric-title">Triaje Autónomo</div>
                 <div class="metric-num">{kpis["automation_rate"]}%</div>
-                <div class="metric-foot">Clasificados sin intervención humana</div>
+                <div class="metric-foot">Procesadas sin intervención manual</div>
             </div>
             <div class="metric-box">
-                <div class="metric-title">Pendientes de Aprobación</div>
+                <div class="metric-title">Pendientes de Firma</div>
                 <div class="metric-num">{kpis["pending_actions"]}</div>
-                <div class="metric-foot">Reglas listas para firma del operador</div>
+                <div class="metric-foot">En cuarentena Human-in-the-Loop</div>
             </div>
         </div>
         """,
@@ -571,32 +573,45 @@ def render_dashboard() -> None:
     )
 
     # =========================================================================
-    # VISTA 1: RESUMEN Y ANÁLISIS DE RED REAL (WIRESHARK / TSHARK + SIMULACIÓN)
+    # VISTA 1: ARQUITECTURA REAL Y CAPTURA DE RED (WIRESHARK / PCAP CIEGO)
     # =========================================================================
-    if nav_section == "1. Resumen y Red Real":
-        st.info(
-            "**Estado de seguridad de tu equipo:** Los incidentes actuales en la base de datos corresponden "
-            "a pruebas controladas (`SIMULACIÓN TEST`). Ninguna regla de bloqueo se aplica sobre tu firewall "
-            "real mientras permanezca activo el modo `SIMULATED`."
-        )
+    if nav_section == "1. Arquitectura y Red Real":
+        with st.expander("Cómo trabajan juntos SIEM, SOC y SOAR en este proyecto", expanded=False):
+            c_a, c_b, c_c = st.columns(3)
+            c_a.markdown(
+                "**1. SIEM (Sensor + ML)**\n\n"
+                "Lee paquetes de red (`tshark` o `.pcap`), agrupa cada 10s por IP y extrae 8 métricas "
+                "(entropía DNS, ratio SYN/ACK, puertos únicos). `IsolationForest` aísla lo anómalo "
+                "sin reglas previas."
+            )
+            c_b.markdown(
+                "**2. SOC (Agentes Inteligentes)**\n\n"
+                "Los agentes reciben la ventana anómala **sin etiqueta**, consultan si la IP es de "
+                "confianza (`known_devices.json`), mapean la técnica MITRE ATT&CK y redactan el diagnóstico."
+            )
+            c_c.markdown(
+                "**3. SOAR (Contención Gobernada)**\n\n"
+                "Genera el comando de bloqueo y lo deja detenido en `PENDING` hasta que tú pulsas "
+                "**Autorizar**. En modo `SIMULATED` nunca modifica tu red real."
+            )
 
-        col_real, col_sim = st.columns(2)
+        col_real, col_blind = st.columns(2)
 
         with col_real:
             with st.container(border=True):
-                st.subheader("Analizar Tu Red Real (Wireshark / Tshark)")
+                st.subheader("1. Analizar Tráfico Real (Wireshark / Tshark)")
                 st.caption(
-                    "Aquí es donde entra en juego Wireshark: captura tráfico real de tu tarjeta de red "
-                    "o sube un archivo .pcap grabado con Wireshark para que los agentes lo auditen."
+                    "Captura paquetes reales de tu tarjeta de red o carga un archivo .pcap guardado "
+                    "desde Wireshark para que los agentes lo clasifiquen."
                 )
 
                 tshark_bin = _find_tshark_binary()
                 if tshark_bin:
-                    st.success(f"Motor Tshark detectado: `{tshark_bin}`")
-                    if st.button("Capturar 8s de Tráfico Real de Mi Red", type="primary", width="stretch"):
-                        with st.spinner("Escuchando interfaz de red durante 8 segundos..."):
+                    st.caption(f"Tshark operativo: `{tshark_bin}`")
+                    if st.button("Capturar 8s de Mi Red Real y Clasificar", type="primary", width="stretch"):
+                        with st.spinner("Escuchando interfaz de red y ejecutando pipeline..."):
                             real_pkts = _capture_live_tshark_packets(tshark_bin, duration_sec=8)
-                            res = _ingest_packets_into_soc(
+                            res = _ingest_packets_blind_pipeline(
                                 packets=real_pkts,
                                 db_path=db_path,
                                 config_path=DEFAULT_CONFIG_PATH,
@@ -605,71 +620,71 @@ def render_dashboard() -> None:
                                 use_llm=(effective_provider != "heuristic"),
                             )
                         st.success(
-                            f"Captura completada: {len(real_pkts)} paquetes analizados en "
-                            f"{res['windows']} ventanas -> {res['alerts']} anomalía(s) detectada(s)."
+                            f"Analizados {len(real_pkts)} paquetes reales ({res['windows']} ventanas) -> "
+                            f"{res['alerts']} alerta(s) detectadas."
                         )
                         st.rerun()
                 else:
-                    st.caption("Tshark no está en el PATH del sistema. Puedes subir un archivo .pcap de Wireshark:")
+                    st.caption("Tshark no detectado en el PATH. Sube un archivo .pcap de Wireshark:")
 
-                uploaded_pcap = st.file_uploader(
-                    "Subir captura de Wireshark (.pcap / .pcapng)",
+                up_file = st.file_uploader(
+                    "Cargar captura Wireshark (.pcap / .pcapng)",
                     type=["pcap", "pcapng"],
                 )
-                if uploaded_pcap is not None:
-                    if st.button("Analizar Archivo PCAP de Wireshark", width="stretch"):
-                        with st.spinner("Extrayendo flujos y ejecutando detector híbrido..."):
-                            with tempfile.NamedTemporaryFile(delete=False, suffix=".pcap") as tmp_f:
-                                tmp_f.write(uploaded_pcap.getvalue())
-                                tmp_path = tmp_f.name
-                            try:
-                                pkts = _load_pcap_compat(tmp_path)
-                                res = _ingest_packets_into_soc(
-                                    packets=pkts,
-                                    db_path=db_path,
-                                    config_path=DEFAULT_CONFIG_PATH,
-                                    source_tag="RED REAL (WIRESHARK PCAP)",
-                                    deps=deps,
-                                    use_llm=(effective_provider != "heuristic"),
-                                )
-                            finally:
-                                Path(tmp_path).unlink(missing_ok=True)
-                        st.success(
-                            f"PCAP procesado: {len(pkts)} paquetes -> {res['windows']} ventanas -> "
-                            f"{res['alerts']} alerta(s) generadas."
-                        )
-                        st.rerun()
-
-        with col_sim:
-            with st.container(border=True):
-                st.subheader("Laboratorio de Simulación (Purple Team)")
-                st.caption(
-                    "Inyecta una cadena de ataque controlada de 4 fases MITRE ATT&CK (Escaneo SYN, "
-                    "Fuerza Bruta, Túnel DNS DGA y Exfiltración) para validar el triaje autónomo."
-                )
-                if st.button("Ejecutar Simulación de 4 Fases + Triaje", width="stretch"):
-                    with st.spinner("Ejecutando simulación Purple Team..."):
-                        sim = run_purple_team_replay(
-                            db_path=db_path,
-                            attacker_ip="192.168.1.214",
-                            target_ip="192.168.1.10",
-                            auto_triage=True,
-                            use_llm=(effective_provider != "heuristic"),
-                        )
+                if up_file is not None and st.button("Analizar PCAP con los Agentes", width="stretch"):
+                    with st.spinner("Extrayendo características y clasificando..."):
+                        with tempfile.NamedTemporaryFile(delete=False, suffix=".pcap") as tmp_f:
+                            tmp_f.write(up_file.getvalue())
+                            tmp_path = tmp_f.name
+                        try:
+                            pkts = _load_pcap_compat(tmp_path)
+                            res = _ingest_packets_blind_pipeline(
+                                packets=pkts,
+                                db_path=db_path,
+                                config_path=DEFAULT_CONFIG_PATH,
+                                source_tag="RED REAL (WIRESHARK PCAP)",
+                                deps=deps,
+                                use_llm=(effective_provider != "heuristic"),
+                            )
+                        finally:
+                            Path(tmp_path).unlink(missing_ok=True)
                     st.success(
-                        f"Simulación completada: {sim['alerts_injected']} fases inyectadas y "
-                        f"{sim['alerts_triaged']} triadas. Ve a '2. Centro de Aprobaciones'."
+                        f"PCAP procesado: {len(pkts)} paquetes -> {res['windows']} ventanas -> "
+                        f"{res['alerts']} alerta(s) clasificadas."
                     )
                     st.rerun()
 
-                st.divider()
-                st.markdown("**Cómo funciona la arquitectura (Por qué no son solo reglas fijas):**")
-                st.markdown(
-                    "- **Capa 1 (Isolation Forest):** Detecta desviaciones estadísticas sin reglas previas.\n"
-                    "- **Capa 2 (Firmas MITRE ATT&CK):** Clasifica técnicas conocidas en tiempo real.\n"
-                    "- **Capa 3 (Agentes PydanticAI):** Verifica si la IP es un dispositivo confiable "
-                    "(`known_devices.json`), redacta el diagnóstico y bloquea acciones peligrosas."
+        with col_blind:
+            with st.container(border=True):
+                st.subheader("2. Prueba Ciega sobre Paquetes Crudos (PCAP)")
+                st.caption(
+                    "Genera un archivo de red mixto (`demo_mixed.pcap`) con tráfico normal + escaneo SYN + "
+                    "túnel DNS y lo pasa **sin etiquetas** por Isolation Forest y los Agentes para demostrar "
+                    "que son ellos quienes descubren y clasifican cada ataque."
                 )
+                if st.button("Inyectar Tráfico Crudo y Clasificar desde Cero", width="stretch"):
+                    with st.spinner("Generando paquetes crudos y ejecutando detección + triaje..."):
+                        pcap_path = build_demo_pcap("data/sample_pcaps/demo_mixed.pcap")
+                        pkts = _load_pcap_compat(str(pcap_path))
+                        res = _ingest_packets_blind_pipeline(
+                            packets=pkts,
+                            db_path=db_path,
+                            config_path=DEFAULT_CONFIG_PATH,
+                            source_tag="PCAP CRUDO (CLASIFICADO POR IA)",
+                            deps=deps,
+                            use_llm=(effective_provider != "heuristic"),
+                        )
+                    st.success(
+                        f"Procesados {len(pkts)} paquetes crudos -> {res['alerts']} amenazas "
+                        f"descubiertas y clasificadas en MITRE ATT&CK."
+                    )
+                    st.rerun()
+
+                if int(kpis["total_alerts"]) == 0:
+                    st.info(
+                        f"La sede **{site_id}** está recién creada y limpia (0 eventos). "
+                        "Usa cualquiera de los dos botones superiores para poblarla con datos reales o de prueba."
+                    )
 
     # =========================================================================
     # VISTA 2: CENTRO DE APROBACIONES (HUMAN-IN-THE-LOOP)
@@ -677,28 +692,23 @@ def render_dashboard() -> None:
     elif nav_section == "2. Centro de Aprobaciones":
         pending_list = fetch_proposed_actions(db_path=db_path, approval_status="PENDING")
 
-        col_h, col_bulk = st.columns([2.6, 1.4])
-        with col_h:
-            st.subheader("Cola de Contención Pendiente de Firma")
-            st.caption(
-                "Cada regla propuesta ha sido generada por el agente de triaje y espera autorización."
-            )
-        with col_bulk:
-            if pending_list:
-                if st.button(
-                    f"Autorizar Todas ({len(pending_list)})",
-                    type="primary",
-                    width="stretch",
-                ):
-                    for item in pending_list:
-                        apply_human_decision(int(item["id"]), "APPROVED", db_path=db_path)
-                    st.toast(f"{len(pending_list)} reglas autorizadas en modo SIMULATED.")
-                    st.rerun()
+        c_head, c_all = st.columns([2.6, 1.4])
+        with c_head:
+            st.subheader(f"Cola de Contención — {site_id}")
+            st.caption("Propuestas generadas por el agente de triaje pendientes de validación humana.")
+        with c_all:
+            if pending_list and st.button(
+                f"Autorizar Todas ({len(pending_list)})",
+                type="primary",
+                width="stretch",
+            ):
+                for item in pending_list:
+                    apply_human_decision(int(item["id"]), "APPROVED", db_path=db_path)
+                st.toast(f"{len(pending_list)} reglas autorizadas en {site_id}.")
+                st.rerun()
 
         if not pending_list:
-            st.success(
-                "No quedan acciones pendientes de firma. Todas las propuestas han sido resueltas."
-            )
+            st.success(f"No hay acciones pendientes de firma en **{site_id}**.")
         else:
             for act in pending_list:
                 linked = alerts_by_id.get(int(act["alert_id"]), {})
@@ -712,14 +722,14 @@ def render_dashboard() -> None:
                         <div class="incident-top">
                             <div class="incident-name">Propuesta #{act["id"]} · {html.escape(title_es)}</div>
                             <div>
-                                <span style="border:1px solid {origin_color};color:{origin_color};padding:2px 8px;border-radius:6px;font-size:0.7rem;font-weight:600;margin-right:6px;">{origin_label}</span>
+                                <span style="border:1px solid {origin_color};color:{origin_color};padding:2px 8px;border-radius:5px;font-size:0.7rem;font-weight:600;margin-right:6px;">{origin_label}</span>
                                 {sev_html}
                             </div>
                         </div>
                         <div class="incident-sub">
-                            Origen: <code>{html.escape(str(act["target_ip"]))}</code> &nbsp;→&nbsp;
-                            Destino: <code>{html.escape(str(linked.get("dst_ip_sample") or "Red Interna"))}</code> &nbsp;·&nbsp;
-                            Marca temporal: {html.escape(str(linked.get("timestamp") or act["created_at"]))}
+                            Origen: <code>{html.escape(str(act["target_ip"]))}</code> &rarr;
+                            Destino: <code>{html.escape(str(linked.get("dst_ip_sample") or "Red Interna"))}</code> ·
+                            {html.escape(str(linked.get("timestamp") or act["created_at"]))}
                         </div>
                         <div class="incident-body">{html.escape(desc_es)}</div>
                     </div>
@@ -727,9 +737,11 @@ def render_dashboard() -> None:
                     unsafe_allow_html=True,
                 )
 
-                with st.expander(f"Detalles técnicos y comando propuesto (#{act['id']})"):
-                    st.write(f"**Justificación del agente:** {act['rationale']}")
+                with st.expander(f"Ver métricas de red y comando propuesto (#{act['id']})"):
+                    st.write(f"**Diagnóstico del agente:** {act['rationale']}")
                     st.code(act["command_preview"], language="bash")
+                    if linked.get("features_json"):
+                        st.json(json.loads(linked["features_json"]))
 
                 b1, b2, _ = st.columns([1.1, 1.3, 2.6])
                 with b1:
@@ -744,27 +756,111 @@ def render_dashboard() -> None:
                         st.rerun()
 
     # =========================================================================
-    # VISTA 3: INVESTIGACIÓN FORENSE (BAJO DEMANDA — ZERO LAG)
+    # VISTA 3: BANCO COMPARATIVO (ML + REGLAS VS. AGENTE LLM LOCAL)
     # =========================================================================
-    elif nav_section == "3. Investigación Forense":
-        st.subheader("Correlación Forense por Host (Threat Hunter)")
+    elif nav_section == "3. Comparativa ML vs. LLM":
+        st.subheader("Demostración Experimental: Motor Determinista vs. Agente LLM Local")
         st.caption(
-            "Selecciona una IP y pulsa 'Iniciar Investigación' para reconstruir su cadena de ataque."
+            "Evalúa exactamente la misma ventana de tráfico con ambos enfoques para comprobar "
+            "cómo el LLM local aporta razonamiento contextual y recomendaciones sin coste por token."
         )
 
+        if not alerts_all:
+            st.info(
+                f"No hay alertas en **{site_id}** todavía. Ve a **1. Arquitectura y Red Real** "
+                "para inyectar tráfico crudo o capturar red real."
+            )
+        else:
+            options_map = {
+                f"Alerta #{a['id']} · {a['src_ip']} · Score ML={a['anomaly_score']}": a
+                for a in alerts_all[:30]
+            }
+            chosen_label = st.selectbox("Selecciona una ventana anómala:", list(options_map.keys()))
+            chosen_alert = options_map[chosen_label]
+
+            with st.expander("Vector de 8 características extraídas de los paquetes", expanded=True):
+                st.json(json.loads(chosen_alert["features_json"]))
+
+            if st.button("Ejecutar Comparativa Lado a Lado", type="primary", width="stretch"):
+                # 1. Evaluación Determinista (ML + Reglas)
+                t0 = time.perf_counter()
+                det_report = asyncio.run(
+                    triage_single_alert(alert_row=chosen_alert, deps=deps, use_llm=False)
+                )
+                det_ms = round((time.perf_counter() - t0) * 1000, 1)
+
+                # 2. Evaluación Agente LLM Local (Ollama)
+                llm_report = None
+                llm_ms = 0.0
+                llm_err = None
+                if ollama_online:
+                    t1 = time.perf_counter()
+                    try:
+                        llm_report = asyncio.run(
+                            triage_single_alert(alert_row=chosen_alert, deps=deps, use_llm=True)
+                        )
+                        llm_ms = round((time.perf_counter() - t1) * 1000, 1)
+                    except Exception as exc:
+                        llm_err = str(exc)
+
+                st.session_state["benchmark_result"] = {
+                    "det_report": det_report,
+                    "det_ms": det_ms,
+                    "llm_report": llm_report,
+                    "llm_ms": llm_ms,
+                    "llm_err": llm_err,
+                }
+
+            bench = st.session_state.get("benchmark_result")
+            if bench:
+                col_det, col_llm = st.columns(2)
+                with col_det:
+                    with st.container(border=True):
+                        r_det = bench["det_report"]
+                        st.markdown("### Capa Determinista (ML + Reglas)")
+                        st.caption(f"Latencia: **{bench['det_ms']} ms** · Coste: **0,00 EUR**")
+                        st.markdown(f"**Severidad:** `{r_det.severity}`")
+                        st.markdown(f"**MITRE ATT&CK:** `{r_det.mitre_technique}`")
+                        st.markdown(f"**Acción:** `{r_det.recommended_action}`")
+                        st.write(r_det.summary)
+
+                with col_llm:
+                    with st.container(border=True):
+                        st.markdown(f"### Agente Local ({configured_model})")
+                        if bench["llm_report"] is not None:
+                            r_llm = bench["llm_report"]
+                            st.caption(f"Latencia: **{bench['llm_ms']} ms** · Coste: **0,00 EUR**")
+                            st.markdown(f"**Severidad:** `{r_llm.severity}`")
+                            st.markdown(f"**MITRE ATT&CK:** `{r_llm.mitre_technique}`")
+                            st.markdown(f"**Acción:** `{r_llm.recommended_action}`")
+                            st.write(r_llm.summary)
+                            st.info(f"**Razonamiento contextual:** {r_llm.rationale}")
+                        elif not ollama_online:
+                            st.warning(
+                                "Ollama no está activo en http://127.0.0.1:11434. "
+                                "Inicia Ollama en Windows (`ollama serve`) para ejecutar el agente LLM."
+                            )
+                        else:
+                            st.error(f"Error al consultar Ollama: {bench['llm_err']}")
+
+    # =========================================================================
+    # VISTA 4: INVESTIGACIÓN FORENSE (THREAT HUNTER)
+    # =========================================================================
+    elif nav_section == "4. Investigación Forense":
+        st.subheader(f"Correlación Forense por Host — {site_id}")
         candidate_ips = sorted({str(a["src_ip"]) for a in alerts_all if a.get("src_ip")})
         c_ip, c_run = st.columns([2.5, 1.2])
         with c_ip:
             chosen_ip = st.selectbox(
                 "IP Objetivo",
-                options=candidate_ips or ["192.168.1.214"],
+                options=candidate_ips or ["192.168.1.99"],
                 label_visibility="collapsed",
             )
         with c_run:
             start_hunt = st.button("Iniciar Investigación", type="primary", width="stretch")
 
         if start_hunt:
-            with st.spinner(f"Correlacionando eventos históricos de {chosen_ip}..."):
+            with st.spinner(f"Correlacionando historial de {chosen_ip}..."):
                 report = asyncio.run(
                     run_threat_hunt(
                         ip=chosen_ip,
@@ -780,88 +876,44 @@ def render_dashboard() -> None:
             m1.metric("Host Analizado", report.target_ip)
             m2.metric("Nivel de Riesgo", report.risk_level)
             m3.metric("Confianza de Compromiso", f"{report.compromise_confidence}%")
-
-            st.markdown("**Secuencia de fases reconstruida:**")
+            st.markdown("**Secuencia reconstruida:**")
             for idx, step in enumerate(report.attack_chain, start=1):
                 st.markdown(f"{idx}. `{step}`")
-
             st.info(f"**Hallazgos forenses:** {report.forensic_findings}")
             st.success(f"**Recomendación operativa:** {report.recommended_next_step}")
-        else:
-            st.caption("Pulsa 'Iniciar Investigación' para ejecutar el sub-agente forense sobre la IP seleccionada.")
 
     # =========================================================================
-    # VISTA 4: REGISTRO DE EVENTOS (SIEM & AUDITORÍA)
+    # VISTA 5: REGISTRO, INFORME PDF/ENS Y COPILOTO
     # =========================================================================
-    elif nav_section == "4. Registro de Eventos":
-        st.subheader("Base de Datos de Incidentes y Auditoría SOAR")
-        f1, f2 = st.columns(2)
-        with f1:
-            sev_filter = st.selectbox("Severidad", ["TODAS", "CRITICAL", "HIGH", "MEDIUM", "LOW"])
-        with f2:
-            origin_filter = st.selectbox("Origen del Dato", ["TODOS", "SIMULACIÓN TEST", "RED REAL"])
+    elif nav_section == "5. Registro y Auditoría ENS":
+        tab_ev, tab_ens, tab_chat = st.tabs(
+            ["Registro de Eventos", "Informe Oficial ENS (PDF / MD)", "Copiloto Analista"]
+        )
 
-        rows_clean: list[dict] = []
-        for a in alerts_all:
-            o_label, _ = _detect_origin_label(a.get("features_json"))
-            if sev_filter != "TODAS" and (a.get("severity") or "").upper() != sev_filter:
-                continue
-            if origin_filter != "TODOS" and o_label != origin_filter:
-                continue
-            rows_clean.append(
-                {
-                    "ID": a["id"],
-                    "Origen": o_label,
-                    "Timestamp (UTC)": a["timestamp"],
-                    "IP Origen": a["src_ip"],
-                    "IP Destino": a.get("dst_ip_sample") or "-",
-                    "Severidad": a.get("severity") or "SIN CLASIFICAR",
-                    "Técnica MITRE": a.get("mitre_technique") or "-",
-                    "Estado": a["status"],
-                    "Diagnóstico": a.get("agent_summary") or "-",
-                }
-            )
+        with tab_ev:
+            rows_clean: list[dict] = []
+            for a in alerts_all:
+                o_label, _ = _detect_origin_label(a.get("features_json"))
+                rows_clean.append(
+                    {
+                        "ID": a["id"],
+                        "Origen": o_label,
+                        "Timestamp": a["timestamp"],
+                        "IP Origen": a["src_ip"],
+                        "Severidad": a.get("severity") or "-",
+                        "MITRE ATT&CK": a.get("mitre_technique") or "-",
+                        "Estado": a["status"],
+                        "Diagnóstico": a.get("agent_summary") or "-",
+                    }
+                )
+            if rows_clean:
+                st.dataframe(pd.DataFrame(rows_clean), width="stretch", hide_index=True)
+            else:
+                st.info(f"Sin eventos registrados en {site_id}.")
 
-        if rows_clean:
-            st.dataframe(pd.DataFrame(rows_clean), width="stretch", hide_index=True)
-        else:
-            st.info("No hay eventos que coincidan con los filtros actuales.")
-
-        st.markdown("#### Bitácora de Decisiones de Contención")
-        all_actions = fetch_proposed_actions(db_path=db_path, approval_status=None)
-        if all_actions:
-            st.dataframe(
-                pd.DataFrame(all_actions)[
-                    [
-                        "id",
-                        "alert_id",
-                        "created_at",
-                        "action_type",
-                        "target_ip",
-                        "approval_status",
-                        "executed_at",
-                    ]
-                ],
-                width="stretch",
-                hide_index=True,
-            )
-
-    # =========================================================================
-    # VISTA 5: INFORME ENS (PDF + MARKDOWN) Y COPILOTO SOC
-    # =========================================================================
-    elif nav_section == "5. Informe ENS y Asistente":
-        col_rep, col_ai = st.columns([1.05, 1.25])
-
-        with col_rep:
-            st.subheader("Documentación de Auditoría ENS")
-            st.caption(
-                "Genera y descarga el informe oficial conforme al Esquema Nacional de Seguridad "
-                "(RD 311/2022) en formato PDF listo para presentar o en Markdown."
-            )
-
+        with tab_ens:
             pdf_bytes = build_ens_pdf_bytes(db_path=db_path, config_path=DEFAULT_CONFIG_PATH)
             md_text = build_ens_markdown_report(db_path=db_path, config_path=DEFAULT_CONFIG_PATH)
-
             d1, d2 = st.columns(2)
             with d1:
                 st.download_button(
@@ -880,62 +932,42 @@ def render_dashboard() -> None:
                     mime="text/markdown",
                     width="stretch",
                 )
-
-            with st.expander("Vista previa del contenido del informe", expanded=True):
+            with st.expander("Vista previa del informe", expanded=True):
                 st.markdown(md_text)
 
-        with col_ai:
-            st.subheader("Asistente Analista SOC")
-            st.caption(f"Motor respondiendo actualmente: **{effective_provider.upper()}**")
-
-            if "soc_messages" not in st.session_state:
-                st.session_state.soc_messages = [
+        with tab_chat:
+            chat_key = f"soc_messages_{site_id}"
+            if chat_key not in st.session_state:
+                st.session_state[chat_key] = [
                     {
                         "role": "assistant",
                         "content": (
-                            f"Consola operativa lista para **{site_id}**. "
-                            f"Hay **{kpis['total_alerts']} eventos** registrados y "
-                            f"**{kpis['pending_actions']} acciones** pendientes de firma. "
-                            "Consulta cualquier IP o solicita un resumen ejecutivo."
+                            f"Copiloto conectado a **{site_id}** (`{db_path}`). "
+                            f"Eventos actuales: **{kpis['total_alerts']}** | "
+                            f"Pendientes: **{kpis['pending_actions']}**."
                         ),
                     }
                 ]
 
-            b_q1, b_q2 = st.columns(2)
-            preset_q: str | None = None
-            with b_q1:
-                if st.button("Resumir incidentes críticos", width="stretch"):
-                    preset_q = "Resume de forma ejecutiva las amenazas críticas detectadas y qué IP las originó."
-            with b_q2:
-                if st.button("Evaluar bloqueos pendientes", width="stretch"):
-                    preset_q = "Explica qué bloqueos están pendientes de aprobación y si afectan a dispositivos confiables."
-
-            for msg in st.session_state.soc_messages:
+            for msg in st.session_state[chat_key]:
                 st.chat_message(msg["role"]).write(msg["content"])
 
-            typed_q = st.chat_input("Escribe una consulta sobre las alertas...")
-            active_q = preset_q or typed_q
-
-            if active_q:
-                st.session_state.soc_messages.append({"role": "user", "content": active_q})
+            if prompt := st.chat_input(f"Consulta sobre {site_id}..."):
+                st.session_state[chat_key].append({"role": "user", "content": prompt})
                 try:
                     if effective_provider == "heuristic":
                         raise RuntimeError("Determinista")
                     with st.spinner(f"Consultando {configured_model}..."):
-                        ans = asyncio.run(ask_assistant(active_q, deps=deps))
-                    ans = f"*[Respondido por {configured_model}]*\n\n{ans}"
+                        ans = asyncio.run(ask_assistant(prompt, deps=deps))
                 except Exception:
                     ans = (
-                        f"*[Respondido por Motor Determinista · 0 ms]*\n\n"
-                        f"En **{site_id}** se registran **{kpis['total_alerts']} alertas** "
+                        f"En **{site_id}** constan **{kpis['total_alerts']} alertas** "
                         f"({kpis['high_critical']} altas/críticas) y **{kpis['pending_actions']} "
-                        "reglas de contención** en espera de firma en la sección **2. Centro de Aprobaciones**."
+                        "acciones** pendientes de aprobación."
                     )
-                st.session_state.soc_messages.append({"role": "assistant", "content": ans})
+                st.session_state[chat_key].append({"role": "assistant", "content": ans})
                 st.rerun()
 
 
 if __name__ == "__main__":
     render_dashboard()
-
-
