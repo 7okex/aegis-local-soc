@@ -38,7 +38,11 @@ from src.db.database import (
 from src.db.models import AlertRecord
 from src.ml.detector import AnomalyDetector
 from src.ml.rules_engine import combine_hybrid_score, evaluate_rules
-from src.sensor.feature_extractor import extract_flow_windows, parse_tshark_line
+from src.sensor.feature_extractor import extract_flow_windows
+try:
+    from src.sensor.live_capture import parse_tshark_line
+except ImportError:
+    parse_tshark_line = None  # type: ignore[assignment]
 from src.sensor.pcap_reader import read_pcap_packets
 
 MITRE_PLAIN_ES: dict[str, tuple[str, str]] = {
@@ -208,7 +212,7 @@ def _capture_live_tshark_packets(tshark_bin: str, duration_sec: int = 8) -> list
     proc = subprocess.run(cmd, capture_output=True, text=True, timeout=duration_sec + 8, check=False)
     parsed: list[dict] = []
     for line in proc.stdout.splitlines():
-        pkt = parse_tshark_line(line)
+        pkt = parse_tshark_line(line) if parse_tshark_line else None
         if pkt is not None:
             parsed.append(pkt)
     return parsed
@@ -925,3 +929,4 @@ def render_dashboard() -> None:
 
 if __name__ == "__main__":
     render_dashboard()
+
