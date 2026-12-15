@@ -1,4 +1,4 @@
-"""Generador de Informes Ejecutivos de Auditoría SOC alineados con ENS (RD 311/2022) y RGPD."""
+﻿"""Generador de Informes Ejecutivos de Auditoría SOC (Markdown y PDF) alineados con ENS y RGPD."""
 
 from __future__ import annotations
 
@@ -8,7 +8,6 @@ import sqlite3
 from collections import Counter
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any
 
 from src.agents.hunter_agent import run_threat_hunt
 from src.agents.llm_provider import (
@@ -185,6 +184,122 @@ def build_ens_markdown_report(
     return "\n".join(lines)
 
 
+def _pdf_escape(text: str) -> str:
+    """Escapa caracteres especiales para cadenas PDF en codificación WinAnsi/Latin-1."""
+    clean = (
+        text.replace("—", "-")
+        .replace("–", "-")
+        .replace("•", "-")
+        .replace("→", "->")
+        .replace("€", "EUR")
+    )
+    encoded = clean.encode("latin-1", errors="replace").decode("latin-1")
+    return encoded.replace("\\", "\\\\").replace("(", "\\(").replace(")", "\\)")
+
+
+def _wrap_text(text: str, max_chars: int = 88) -> list[str]:
+    words = text.split()
+    if not words:
+        return [""]
+    lines: list[str] = []
+    current = words[0]
+    for w in words[1:]:
+        if len(current) + 1 + len(w) <= max_chars:
+            current += " " + w
+        else:
+            lines.append(current)
+            current = w
+    lines.append(current)
+    return lines
+
+
+def build_ens_pdf_bytes(
+    db_path: str = DEFAULT_DB_PATH,
+    config_path: str = "config/settings.yaml",
+) -> bytes:
+    """Genera un documento PDF ejecutivo (A4 multipágina) listo para auditoría ENS."""
+    md_text = build_ens_markdown_report(db_path=db_path, config_path=config_path)
+
+    # Preparar líneas estructuradas (font_key, font_size, text, extra_space)
+    styled_lines: list[tuple[str, int, str, int]] = []
+    for raw in md_text.splitlines():
+        line = raw.strip()
+        if not line or set(line) <= {"|", "-", ":"}:
+            continue
+        cleaned = line.replace("**", "").replace("`", "")
+        if cleaned.startswith("# "):
+            styled_lines.append(("F2", 15, cleaned[2:], 8))
+        elif cleaned.startswith("## "):
+            styled_lines.append(("F2", 12, cleaned[3:], 6))
+        elif cleaned.startswith("### "):
+            styled_lines.append(("F2", 10, cleaned[4:], 4))
+        elif cleaned.startswith("|"):
+            cells = [c.strip() for c in cleaned.strip("|").split("|")]
+            row_str = "  |  ".join(cells)
+            for part in _wrap_text(row_str, max_chars=92):
+                styled_lines.append(("F3", 8, part, 2))
+        else:
+            for part in _wrap_text(cleaned, max_chars=88):
+                styled_lines.append(("F1", 10, part, 3))
+
+    # Paginación A4 (595 x 842 pt)
+    pages_ops: list[list[str]] = [[]]
+    y = 785
+    for font_key, size, txt, gap in styled_lines:
+        if y < 60:
+            pages_ops.append([])
+            y = 785
+        esc = _pdf_escape(txt)
+        pages_ops[-1].append(f"BT /{font_key} {size} Tf 48 {y} Td ({esc}) Tj ET")
+        y -= size + gap
+
+    # Construcción de objetos PDF 1.4 estándar
+    objects: list[str] = []
+    # Obj 1: Catalog, Obj 2: Pages, Obj 3-5: Fuentes estándar Type1
+    objects.append("<< /Type /Catalog /Pages 2 0 R >>")
+    page_obj_nums = [6 + i * 2 for i in range(len(pages_ops))]
+    kids_str = " ".join(f"{n} 0 R" for n in page_obj_nums)
+    objects.append(f"<< /Type /Pages /Kids [{kids_str}] /Count {len(pages_ops)} >>")
+    objects.append("<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica /Encoding /WinAnsiEncoding >>")
+    objects.append("<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica-Bold /Encoding /WinAnsiEncoding >>")
+    objects.append("<< /Type /Font /Subtype /Type1 /BaseFont /Courier /Encoding /WinAnsiEncoding >>")
+
+    for idx, ops in enumerate(pages_ops):
+        page_num = 6 + idx * 2
+        content_num = page_num + 1
+        footer = f"BT /F1 8 Tf 48 32 Td (Local Agentic SOC - Informe de Auditoria ENS RD 311/2022 - Pagina {idx + 1}/{len(pages_ops)}) Tj ET"
+        stream_body = "\n".join(ops + [footer])
+        stream_bytes = stream_body.encode("latin-1", errors="replace")
+        page_dict = (
+            f"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 595 842] "
+            f"/Resources << /Font << /F1 3 0 R /F2 4 0 R /F3 5 0 R >> >> "
+            f"/Contents {content_num} 0 R >>"
+        )
+        content_obj = f"<< /Length {len(stream_bytes)} >>\nstream\n{stream_body}\nendstream"
+        objects.append(page_dict)
+        objects.append(content_obj)
+
+    pdf_parts: list[bytes] = [b"%PDF-1.4\n"]
+    offsets: list[int] = [0]
+    for obj_id, body in enumerate(objects, start=1):
+        offsets.append(sum(len(p) for p in pdf_parts))
+        chunk = f"{obj_id} 0 obj\n{body}\nendobj\n".encode("latin-1", errors="replace")
+        pdf_parts.append(chunk)
+
+    xref_offset = sum(len(p) for p in pdf_parts)
+    xref_lines = [f"xref\n0 {len(objects) + 1}\n", "0000000000 65535 f \n"]
+    for off in offsets[1:]:
+        xref_lines.append(f"{off:010d} 00000 n \n")
+
+    trailer = (
+        f"trailer\n<< /Size {len(objects) + 1} /Root 1 0 R >>\n"
+        f"startxref\n{xref_offset}\n%%EOF\n"
+    )
+    pdf_parts.append("".join(xref_lines).encode("latin-1"))
+    pdf_parts.append(trailer.encode("latin-1"))
+    return b"".join(pdf_parts)
+
+
 def export_report_to_file(
     db_path: str = DEFAULT_DB_PATH,
     config_path: str = "config/settings.yaml",
@@ -204,12 +319,42 @@ def export_report_to_file(
     return out_file
 
 
+def export_report_to_pdf(
+    db_path: str = DEFAULT_DB_PATH,
+    config_path: str = "config/settings.yaml",
+    output_dir: str = "reports",
+) -> Path:
+    """Genera el informe ejecutivo en formato PDF y lo guarda en disco."""
+    cfg = load_soc_settings(config_path) if Path(config_path).is_file() else {}
+    site_id = str(cfg.get("tenant", {}).get("site_id", "Cliente-Auditado-01")).replace(" ", "_")
+    stamp = datetime.now(timezone.utc).strftime("%Y%m%d_%H%M%S")
+
+    out_folder = Path(output_dir)
+    out_folder.mkdir(parents=True, exist_ok=True)
+    out_file = out_folder / f"incident_report_{site_id}_{stamp}.pdf"
+
+    pdf_bytes = build_ens_pdf_bytes(db_path=db_path, config_path=config_path)
+    out_file.write_bytes(pdf_bytes)
+    return out_file
+
+
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description="Exporta informe ejecutivo de auditoría SOC (ENS).")
-    parser.add_argument("--output-dir", default="reports", help="Carpeta de salida del informe .md")
+    parser.add_argument("--output-dir", default="reports", help="Carpeta de salida del informe")
+    parser.add_argument(
+        "--format",
+        choices=("md", "pdf", "both"),
+        default="both",
+        help="Formato de exportación: md, pdf o both",
+    )
     args = parser.parse_args()
 
     cfg = load_soc_settings("config/settings.yaml") if Path("config/settings.yaml").is_file() else {}
     db = cfg.get("database", {}).get("db_path", DEFAULT_DB_PATH)
-    report_path = export_report_to_file(db_path=db, output_dir=args.output_dir)
-    print(f"[OK] Informe ejecutivo ENS generado en '{report_path}' ({report_path.stat().st_size} bytes)")
+
+    if args.format in ("md", "both"):
+        md_path = export_report_to_file(db_path=db, output_dir=args.output_dir)
+        print(f"[OK] Informe Markdown generado en '{md_path}' ({md_path.stat().st_size} bytes)")
+    if args.format in ("pdf", "both"):
+        pdf_path = export_report_to_pdf(db_path=db, output_dir=args.output_dir)
+        print(f"[OK] Informe PDF generado en '{pdf_path}' ({pdf_path.stat().st_size} bytes)")
