@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import ipaddress
 import math
 from collections import Counter, defaultdict
 from collections.abc import Iterable
@@ -20,6 +21,23 @@ FEATURE_NAMES: tuple[str, ...] = (
     "dns_query_count",
     "max_dns_entropy",
 )
+
+
+def is_noise_ip(ip: str) -> bool:
+    """Devuelve True si la IP es broadcast, multicast, link-local o no especificada."""
+    clean_ip = ip.strip().split("%", 1)[0]
+    if not clean_ip or clean_ip == "255.255.255.255":
+        return True
+    try:
+        addr = ipaddress.ip_address(clean_ip)
+    except ValueError:
+        return True
+    return addr.is_unspecified or addr.is_multicast or addr.is_link_local
+
+
+def is_noise_packet(pkt: PacketRecord) -> bool:
+    """Devuelve True si origen o destino pertenecen a rangos de ruido de descubrimiento."""
+    return is_noise_ip(pkt.src_ip) or is_noise_ip(pkt.dst_ip)
 
 
 def compute_shannon_entropy(text: str) -> float:
@@ -100,6 +118,8 @@ def extract_flow_windows(
 
     buckets: dict[tuple[float, str], list[PacketRecord]] = defaultdict(list)
     for pkt in packets:
+        if is_noise_packet(pkt):
+            continue
         bucket_start = float(math.floor(pkt.timestamp / window_seconds) * window_seconds)
         buckets[(bucket_start, pkt.src_ip)].append(pkt)
 

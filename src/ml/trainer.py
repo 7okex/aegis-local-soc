@@ -93,6 +93,7 @@ def generate_benign_training_data(
 def train_isolation_forest(
     config_path: str | Path = DEFAULT_CONFIG_PATH,
     benign_pcap_path: str | Path | None = None,
+    benign_windows: list[FlowWindow] | None = None,
     n_synthetic_samples: int = 1000,
 ) -> TrainingResult:
     """Entrena StandardScaler e IsolationForest y persiste ambos artefactos con joblib."""
@@ -112,6 +113,13 @@ def train_isolation_forest(
         windows = extract_flow_windows(packets, window_seconds=window_seconds)
         if windows:
             frames.append(windows_to_dataframe(windows))
+
+    if benign_windows:
+        real_df = windows_to_dataframe(benign_windows)
+        if not real_df.empty:
+            # Pondera el tráfico real capturado (~250 muestras) frente al baseline sintético
+            repeat_factor = max(1, 250 // len(real_df))
+            frames.append(pd.concat([real_df] * repeat_factor, ignore_index=True))
 
     if n_synthetic_samples > 0 or not frames:
         frames.append(
