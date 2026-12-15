@@ -1,0 +1,177 @@
+%PDF-1.4
+1 0 obj
+<< /Type /Catalog /Pages 2 0 R >>
+endobj
+2 0 obj
+<< /Type /Pages /Kids [6 0 R 8 0 R] /Count 2 >>
+endobj
+3 0 obj
+<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica /Encoding /WinAnsiEncoding >>
+endobj
+4 0 obj
+<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica-Bold /Encoding /WinAnsiEncoding >>
+endobj
+5 0 obj
+<< /Type /Font /Subtype /Type1 /BaseFont /Courier /Encoding /WinAnsiEncoding >>
+endobj
+6 0 obj
+<< /Type /Page /Parent 2 0 R /MediaBox [0 0 595 842] /Resources << /Font << /F1 3 0 R /F2 4 0 R /F3 5 0 R >> >> /Contents 7 0 R >>
+endobj
+7 0 obj
+<< /Length 5631 >>
+stream
+BT /F2 15 Tf 48 785 Td (Informe Ejecutivo de Seguridad y Auditoría SOC - Cliente-Auditado-01) Tj ET
+BT /F2 12 Tf 48 762 Td (1. Metadatos de Gobierno y Soberanía del Dato) Tj ET
+BT /F3 8 Tf 48 744 Td (Parámetro de Auditoría | Valor Registrado) Tj ET
+BT /F3 8 Tf 48 734 Td (Entidad / Sede Auditada | Cliente-Auditado-01) Tj ET
+BT /F3 8 Tf 48 724 Td (Responsable de Supervisión | Auditor SOC Externo) Tj ET
+BT /F3 8 Tf 48 714 Td (Fecha de Emisión | 2026-12-15 13:31:45 UTC) Tj ET
+BT /F3 8 Tf 48 704 Td (Motor de Inferencia Agéntica | ollama) Tj ET
+BT /F3 8 Tf 48 694 Td (Modo de Ejecución SOAR | SIMULATED \(Validación Human-in-the-Loop obligatoria\)) Tj ET
+BT /F3 8 Tf 48 684 Td (Marco Normativo | Esquema Nacional de Seguridad \(ENS - RD 311/2022\) y RGPD) Tj ET
+BT /F2 12 Tf 48 674 Td (2. Indicadores Clave de Desempeño \(KPIs - Automatización Tier-1\)) Tj ET
+BT /F3 8 Tf 48 656 Td (Indicador Operativo | Métrica) Tj ET
+BT /F3 8 Tf 48 646 Td (Incidentes Detectados \(ML + Reglas MITRE\) | 19) Tj ET
+BT /F3 8 Tf 48 636 Td (Tasa de Triaje Autónomo \(Zero-Touch Tier-1\) | 100.0% \(19/19\)) Tj ET
+BT /F3 8 Tf 48 626 Td (Alertas Críticas / Altas | 5 CRITICAL / 0 HIGH) Tj ET
+BT /F3 8 Tf 48 616 Td (Contenciones Pendientes de Aprobación | 1) Tj ET
+BT /F3 8 Tf 48 606 Td (Contenciones Aprobadas / Ejecutadas | 5) Tj ET
+BT /F2 12 Tf 48 596 Td (3. Cobertura de Tácticas y Técnicas MITRE ATT&CK) Tj ET
+BT /F3 8 Tf 48 578 Td (Técnica MITRE ATT&CK | Detecciones) Tj ET
+BT /F3 8 Tf 48 568 Td (T1046 - Network Service Discovery | 13) Tj ET
+BT /F3 8 Tf 48 558 Td (T1071.004 - Application Layer Protocol: DNS | 4) Tj ET
+BT /F3 8 Tf 48 548 Td (T1048 - Exfiltration Over Alternative Protocol | 1) Tj ET
+BT /F3 8 Tf 48 538 Td (T1046 - Network Service Discovery; T1071.004 - Application Layer Protocol: DNS | 1) Tj ET
+BT /F2 12 Tf 48 528 Td (4. Correlación Forense \(Sub-Agente Threat Hunter\)) Tj ET
+BT /F2 10 Tf 48 510 Td (Host Investigado: 192.168.1.214 \(Riesgo: CRITICAL | Confianza: 98%\)) Tj ET
+BT /F1 10 Tf 48 496 Td (- Beaconing / Persistencia detectada: Sí) Tj ET
+BT /F1 10 Tf 48 483 Td (- Cadena de ataque observada: T1071.004 - Application Layer Protocol: DNS, T1048 -) Tj ET
+BT /F1 10 Tf 48 470 Td (Exfiltration Over Alternative Protocol) Tj ET
+BT /F1 10 Tf 48 457 Td (- Hallazgos forenses: Correlación forense sobre 4 incidente\(s\) de 192.168.1.214: puertos) Tj ET
+BT /F1 10 Tf 48 444 Td (máximos sondeados=80, entropía DNS máxima=4.35, volumen acumulado=886,130 bytes.) Tj ET
+BT /F1 10 Tf 48 431 Td (Tácticas identificadas: T1071.004 - Application Layer Protocol: DNS, T1048 -) Tj ET
+BT /F1 10 Tf 48 418 Td (Exfiltration Over Alternative Protocol.) Tj ET
+BT /F1 10 Tf 48 405 Td (- Recomendación al operador: Aprobar bloqueo BLOCK_IP sobre 192.168.1.214 en la cola) Tj ET
+BT /F1 10 Tf 48 392 Td (SOAR y revisar procesos salientes.) Tj ET
+BT /F2 10 Tf 48 379 Td (Host Investigado: 162.159.130.234 \(Riesgo: MEDIUM | Confianza: 59%\)) Tj ET
+BT /F1 10 Tf 48 365 Td (- Beaconing / Persistencia detectada: No) Tj ET
+BT /F1 10 Tf 48 352 Td (- Cadena de ataque observada: T1046 - Network Service Discovery) Tj ET
+BT /F1 10 Tf 48 339 Td (- Hallazgos forenses: Correlación forense sobre 2 incidente\(s\) de 162.159.130.234:) Tj ET
+BT /F1 10 Tf 48 326 Td (puertos máximos sondeados=1, entropía DNS máxima=0.00, volumen acumulado=1,119 bytes.) Tj ET
+BT /F1 10 Tf 48 313 Td (Tácticas identificadas: T1046 - Network Service Discovery.) Tj ET
+BT /F1 10 Tf 48 300 Td (- Recomendación al operador: Aprobar bloqueo BLOCK_IP sobre 162.159.130.234 en la cola) Tj ET
+BT /F1 10 Tf 48 287 Td (SOAR y revisar procesos salientes.) Tj ET
+BT /F2 10 Tf 48 274 Td (Host Investigado: 37.27.171.183 \(Riesgo: MEDIUM | Confianza: 47%\)) Tj ET
+BT /F1 10 Tf 48 260 Td (- Beaconing / Persistencia detectada: No) Tj ET
+BT /F1 10 Tf 48 247 Td (- Cadena de ataque observada: T1046 - Network Service Discovery) Tj ET
+BT /F1 10 Tf 48 234 Td (- Hallazgos forenses: Correlación forense sobre 1 incidente\(s\) de 37.27.171.183: puertos) Tj ET
+BT /F1 10 Tf 48 221 Td (máximos sondeados=1, entropía DNS máxima=0.00, volumen acumulado=66 bytes. Tácticas) Tj ET
+BT /F1 10 Tf 48 208 Td (identificadas: T1046 - Network Service Discovery.) Tj ET
+BT /F1 10 Tf 48 195 Td (- Recomendación al operador: Aprobar bloqueo BLOCK_IP sobre 37.27.171.183 en la cola) Tj ET
+BT /F1 10 Tf 48 182 Td (SOAR y revisar procesos salientes.) Tj ET
+BT /F2 12 Tf 48 169 Td (5. Registro de Incidentes y Decisiones de Contención \(Human-in-the-Loop\)) Tj ET
+BT /F3 8 Tf 48 151 Td (ID | Timestamp \(UTC\) | IP Origen | Severidad | Técnica MITRE | Estado | Diagnóstico del) Tj ET
+BT /F3 8 Tf 48 141 Td (Agente) Tj ET
+BT /F3 8 Tf 48 131 Td (108 | 2026-12-15T13:23:11Z | 192.168.1.214 | LOW | T1048 - Exfiltration Over Alternative) Tj ET
+BT /F3 8 Tf 48 121 Td (Protocol | TRIAGED | La IP 192.168.1.214 ha generado una alerta con un score de -0.19, pero) Tj ET
+BT /F3 8 Tf 48 111 Td (no cumple con las condiciones para técnicas MITRE ATT&CK específicas. Se recomienda) Tj ET
+BT /F3 8 Tf 48 101 Td (monitorear continuamente esta IP.) Tj ET
+BT /F3 8 Tf 48 91 Td (107 | 2026-12-15T13:22:41Z | 192.168.1.214 | CRITICAL | T1071.004 - Application Layer) Tj ET
+BT /F3 8 Tf 48 81 Td (Protocol: DNS | TRIAGED | La IP 192.168.1.214 ha generado una alerta con un score de -0.2 y) Tj ET
+BT /F3 8 Tf 48 71 Td (se ha identificado que está realizando una gran cantidad de consultas DNS con alta entropía,) Tj ET
+BT /F3 8 Tf 48 61 Td (lo cual es un indicativo de DGA o DNS Tunneling / C2. Dado que la IP no es conocida y no) Tj ET
+BT /F1 8 Tf 48 32 Td (Local Agentic SOC - Informe de Auditoria ENS RD 311/2022 - Pagina 1/2) Tj ET
+endstream
+endobj
+8 0 obj
+<< /Type /Page /Parent 2 0 R /MediaBox [0 0 595 842] /Resources << /Font << /F1 3 0 R /F2 4 0 R /F3 5 0 R >> >> /Contents 9 0 R >>
+endobj
+9 0 obj
+<< /Length 7255 >>
+stream
+BT /F3 8 Tf 48 785 Td (está en la lista blanca, se recomienda bloquear la IP para evitar posibles actividades) Tj ET
+BT /F3 8 Tf 48 775 Td (maliciosas.) Tj ET
+BT /F3 8 Tf 48 765 Td (106 | 2026-12-15T13:22:11Z | 192.168.1.214 | CRITICAL | T1071.004 - Application Layer) Tj ET
+BT /F3 8 Tf 48 755 Td (Protocol: DNS | TRIAGED | La IP 192.168.1.214 ha generado una alerta con un score de -0.14,) Tj ET
+BT /F3 8 Tf 48 745 Td (lo cual no cumple con las condiciones para técnicas MITRE ATT&CK específicas. Sin embargo,) Tj ET
+BT /F3 8 Tf 48 735 Td (dada su historial de alertas previas, se recomienda bloquear la IP para evitar posibles) Tj ET
+BT /F3 8 Tf 48 725 Td (actividades maliciosas.) Tj ET
+BT /F3 8 Tf 48 715 Td (105 | 2026-12-15T13:21:41Z | 192.168.1.214 | CRITICAL | T1071.004 - Application Layer) Tj ET
+BT /F3 8 Tf 48 705 Td (Protocol: DNS | TRIAGED | La IP 192.168.1.214 ha generado múltiples alertas previas con) Tj ET
+BT /F3 8 Tf 48 695 Td (técnicas MITRE ATT&CK relacionadas con exfiltración y DNS. Se recomienda mantenerla) Tj ET
+BT /F3 8 Tf 48 685 Td (bloqueada para mitigar riesgos.) Tj ET
+BT /F3 8 Tf 48 675 Td (92 | 2026-12-15T12:02:30Z | 37.27.171.183 | MEDIUM | T1046 - Network Service Discovery |) Tj ET
+BT /F3 8 Tf 48 665 Td (TRIAGED | Desviación estadística detectada por IsolationForest \(score=-0.1218\).) Tj ET
+BT /F3 8 Tf 48 655 Td (91 | 2026-12-15T12:02:30Z | 35.186.224.33 | MEDIUM | T1046 - Network Service Discovery |) Tj ET
+BT /F3 8 Tf 48 645 Td (TRIAGED | Desviación estadística detectada por IsolationForest \(score=-0.1218\).) Tj ET
+BT /F3 8 Tf 48 635 Td (90 | 2026-12-15T12:02:30Z | 34.40.52.46 | MEDIUM | T1046 - Network Service Discovery |) Tj ET
+BT /F3 8 Tf 48 625 Td (TRIAGED | Desviación estadística detectada por IsolationForest \(score=-0.1218\).) Tj ET
+BT /F3 8 Tf 48 615 Td (89 | 2026-12-15T12:02:30Z | 216.58.205.234 | MEDIUM | T1046 - Network Service Discovery |) Tj ET
+BT /F3 8 Tf 48 605 Td (TRIAGED | Desviación estadística detectada por IsolationForest \(score=-0.1218\).) Tj ET
+BT /F3 8 Tf 48 595 Td (88 | 2026-12-15T12:02:30Z | 216.58.204.170 | MEDIUM | T1046 - Network Service Discovery |) Tj ET
+BT /F3 8 Tf 48 585 Td (TRIAGED | Desviación estadística detectada por IsolationForest \(score=-0.1008\).) Tj ET
+BT /F3 8 Tf 48 575 Td (87 | 2026-12-15T12:02:30Z | 212.166.132.96 | MEDIUM | T1046 - Network Service Discovery |) Tj ET
+BT /F3 8 Tf 48 565 Td (TRIAGED | Desviación estadística detectada por IsolationForest \(score=-0.1139\).) Tj ET
+BT /F3 8 Tf 48 555 Td (86 | 2026-12-15T12:02:30Z | 18.67.250.18 | MEDIUM | T1046 - Network Service Discovery |) Tj ET
+BT /F3 8 Tf 48 545 Td (TRIAGED | Desviación estadística detectada por IsolationForest \(score=-0.1137\).) Tj ET
+BT /F3 8 Tf 48 535 Td (85 | 2026-12-15T12:02:30Z | 162.159.130.234 | MEDIUM | T1046 - Network Service Discovery |) Tj ET
+BT /F3 8 Tf 48 525 Td (TRIAGED | Desviación estadística detectada por IsolationForest \(score=-0.0971\).) Tj ET
+BT /F3 8 Tf 48 515 Td (84 | 2026-12-15T12:02:30Z | 157.240.243.60 | MEDIUM | T1046 - Network Service Discovery |) Tj ET
+BT /F3 8 Tf 48 505 Td (TRIAGED | Desviación estadística detectada por IsolationForest \(score=-0.0880\).) Tj ET
+BT /F3 8 Tf 48 495 Td (83 | 2026-12-15T12:02:20Z | 84.17.62.9 | MEDIUM | T1046 - Network Service Discovery |) Tj ET
+BT /F3 8 Tf 48 485 Td (TRIAGED | Desviación estadística detectada por IsolationForest \(score=-0.1218\).) Tj ET
+BT /F3 8 Tf 48 475 Td (82 | 2026-12-15T12:02:20Z | 74.151.238.98 | MEDIUM | T1046 - Network Service Discovery |) Tj ET
+BT /F3 8 Tf 48 465 Td (TRIAGED | Desviación estadística detectada por IsolationForest \(score=-0.1218\).) Tj ET
+BT /F3 8 Tf 48 455 Td (81 | 2026-12-15T12:02:20Z | 192.168.0.30 | MEDIUM | T1046 - Network Service Discovery |) Tj ET
+BT /F3 8 Tf 48 445 Td (TRIAGED | Desviación estadística detectada por IsolationForest \(score=-0.1142\).) Tj ET
+BT /F3 8 Tf 48 435 Td (80 | 2026-12-15T12:02:20Z | 162.159.130.234 | MEDIUM | T1046 - Network Service Discovery |) Tj ET
+BT /F3 8 Tf 48 425 Td (TRIAGED | Desviación estadística detectada por IsolationForest \(score=-0.1165\).) Tj ET
+BT /F3 8 Tf 48 415 Td (2 | 2023-11-14T22:14:00Z | 192.168.1.77 | CRITICAL | T1071.004 - Application Layer Protocol:) Tj ET
+BT /F3 8 Tf 48 405 Td (DNS | TRIAGED | La IP 192.168.1.77 ha generado una alerta con un alto nivel de sospecha de) Tj ET
+BT /F3 8 Tf 48 395 Td (DGA o DNS Tunneling / C2. No se ha encontrado registro previo de esta IP en el inventario) Tj ET
+BT /F3 8 Tf 48 385 Td (local ni en la lista blanca.) Tj ET
+BT /F3 8 Tf 48 375 Td (1 | 2023-11-14T22:13:50Z | 192.168.1.99 | CRITICAL | T1046 - Network Service Discovery;) Tj ET
+BT /F3 8 Tf 48 365 Td (T1071.004 - Application Layer Protocol: DNS | TRIAGED | La IP 192.168.1.99 ha realizado un) Tj ET
+BT /F3 8 Tf 48 355 Td (escaneo de puertos TCP SYN Stealth y ha realizado una consulta DNS con alta entropía, lo que) Tj ET
+BT /F3 8 Tf 48 345 Td (sugiere un comportamiento sospechoso. Se recomienda bloquear la IP para contener el) Tj ET
+BT /F3 8 Tf 48 335 Td (comportamiento.) Tj ET
+BT /F2 10 Tf 48 325 Td (Cola de Acciones SOAR Auditadas) Tj ET
+BT /F3 8 Tf 48 311 Td (Acción ID | Alerta ID | Tipo | IP Objetivo | Comando Propuesto | Estado Aprobación) Tj ET
+BT /F3 8 Tf 48 301 Td (14 | 105 | BLOCK_IP | 192.168.1.214 | sudo ufw deny from 192.168.1.214 to any | PENDING) Tj ET
+BT /F3 8 Tf 48 291 Td (13 | 106 | BLOCK_IP | 192.168.1.214 | sudo ufw deny from 192.168.1.214 to any | EXECUTED) Tj ET
+BT /F3 8 Tf 48 281 Td (12 | 107 | BLOCK_IP | 192.168.1.214 | sudo ufw deny from 192.168.1.214 to any | EXECUTED) Tj ET
+BT /F3 8 Tf 48 271 Td (11 | 108 | MONITOR_ONLY | 192.168.1.214 | # MONITOR_ONLY: observar tráfico de 192.168.1.214) Tj ET
+BT /F3 8 Tf 48 261 Td (sin modificar firewall | EXECUTED) Tj ET
+BT /F3 8 Tf 48 251 Td (2 | 2 | BLOCK_IP | 192.168.1.77 | sudo ufw deny from 192.168.1.77 to any | EXECUTED) Tj ET
+BT /F3 8 Tf 48 241 Td (1 | 1 | BLOCK_IP | 192.168.1.99 | sudo ufw deny from 192.168.1.99 to any | EXECUTED) Tj ET
+BT /F2 12 Tf 48 231 Td (6. Mapeo de Cumplimiento ENS \(RD 311/2022\) y RGPD) Tj ET
+BT /F1 10 Tf 48 213 Td (- [op.mon.1] Detección de intrusiones: Supervisión continua híbrida \(detección) Tj ET
+BT /F1 10 Tf 48 200 Td (estadística no supervisada *Isolation Forest* + firmas deterministas MITRE ATT&CK\).) Tj ET
+BT /F1 10 Tf 48 187 Td (- [op.mon.2] Sistema de métricas e indicadores: Consolidación centralizada de severidad,) Tj ET
+BT /F1 10 Tf 48 174 Td (tasa de automatización Tier-1 y tiempos de triaje en SQLite WAL.) Tj ET
+BT /F1 10 Tf 48 161 Td (- [op.exp.8] Registro de la actividad y control de cambios: Toda acción de mitigación) Tj ET
+BT /F1 10 Tf 48 148 Td (queda bloqueada en estado PENDING hasta recibir autorización explícita del operador) Tj ET
+BT /F1 10 Tf 48 135 Td (humano, evitando bloqueos autónomos sobre infraestructura crítica \(whitelist_ips\).) Tj ET
+BT /F1 10 Tf 48 122 Td (- RGPD \(Minimización y Soberanía\): El análisis de flujos opera sobre metadatos agregados) Tj ET
+BT /F1 10 Tf 48 109 Td (de red sin inspección intrusiva de contenido personal y soporta ejecución 100 % local) Tj ET
+BT /F1 10 Tf 48 96 Td (\(ollama / vllm\).) Tj ET
+BT /F1 8 Tf 48 32 Td (Local Agentic SOC - Informe de Auditoria ENS RD 311/2022 - Pagina 2/2) Tj ET
+endstream
+endobj
+xref
+0 10
+0000000000 65535 f 
+0000000009 00000 n 
+0000000058 00000 n 
+0000000121 00000 n 
+0000000218 00000 n 
+0000000320 00000 n 
+0000000415 00000 n 
+0000000561 00000 n 
+0000006244 00000 n 
+0000006390 00000 n 
+trailer
+<< /Size 10 /Root 1 0 R >>
+startxref
+13697
+%%EOF

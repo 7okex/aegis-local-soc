@@ -1,0 +1,12 @@
+{
+  "analista_soc": {
+    "display_name": "Pedro Porro",
+    "role": "SENIOR_ANALYST",
+    "role_label": "Analista Senior (Contención + Simulación)",
+    "can_enforce": true,
+    "can_simulate": true,
+    "salt": "d67398c7191ad7e3ef74a42b618a3ff3",
+    "password_hash": "350aeb783431e042ca70e57b1d479fe9fe3da58de2a67b2d1b132f23d923eebc",
+    "created_at": "2026-12-15T16:17:55Z"
+  }
+}
