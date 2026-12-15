@@ -1,72 +1,93 @@
-﻿# Local Agentic SOC — Sistema Autónomo de Operaciones de Seguridad (Modelo MSSP / ENS)
+# Aegis Local SOC — Centro de Operaciones de Seguridad Autónomo 100 % Local
 
-Arquitectura híbrida y soberana de **Centro de Operaciones de Seguridad (SOC) Autónomo** diseñada para sustituir el triaje manual de nivel 1 (*Zero-Touch Tier-1*) bajo supervisión de un único operador o auditor externo, cumpliendo los controles del **Esquema Nacional de Seguridad (ENS — RD 311/2022)** y el **RGPD**.
+![Python](https://img.shields.io/badge/Python-3.12%2B-3776AB?logo=python&logoColor=white)
+![Machine Learning](https://img.shields.io/badge/ML-Isolation%20Forest-FF6F00?logo=scikitlearn&logoColor=white)
+![Local LLM](https://img.shields.io/badge/LLM-Ollama%20%2B%20PydanticAI-10B981)
+![Compliance](https://img.shields.io/badge/Compliance-MITRE%20ATT%26CK%20%7C%20ENS%20%7C%20RGPD-0284C7)
 
----
+**Aegis Local SOC** es una plataforma autónoma de detección de intrusiones, triaje inteligente y respuesta supervisada (*SIEM · SOC · SOAR*) diseñada para ejecutarse **100 % en local**, sin suscripciones cloud, sin costes de API y con soberanía total sobre la telemetría de red.
 
-## 1. Arquitectura Híbrida en Dos Etapas
-
-1. **Capa de Detección Estadística y Determinista (0 Tokens LLM):**
-   * **Captura (`src/sensor/`):** Ingesta determinista de archivos `.pcap` mediante **Scapy** (`pcap_reader.py`) y captura en tiempo real sobre interfaz de red con **Tshark** (`live_capture.py`).
-   * **Extracción de Características (`feature_extractor.py`):** Agregación por ventanas deslizantes de **10 segundos por `src_ip`** calculando 8 métricas de comportamiento (volumen de paquetes/bytes, dispersión de IPs/puertos destino, ratio `TCP SYN/ACK`, tamaño medio de paquete, frecuencia DNS y entropía de Shannon de subdominios).
-   * **Detector Híbrido (`src/ml/detector.py` + `rules_engine.py`):** Combina aprendizaje no supervisado (**Isolation Forest**) con 5 firmas deterministas mapeadas a **MITRE ATT&CK** (`T1046`, `T1110`, `T1071.004`, `T1048`, `T1498`).
-
-2. **Capa de Razonamiento Agéntico y Contención Gobernada (PydanticAI):**
-   * **Selector Multi-Motor (`src/agents/llm_provider.py`):** Soporta inferencia 100 % soberana en local mediante **Ollama** (`qwen2.5:7b`), despliegue empresarial on-premise con **vLLM**, conexión opcional a **API empresarial** (`enterprise_api`) o modo determinista (`heuristic`).
-   * **Worker Autónomo Tier-1 (`autonomous_worker.py` + `triage_agent.py`):** Clasifica severidad, asigna técnica MITRE ATT&CK, contrasta el inventario de activos (`known_devices.json`) y registra propuestas de mitigación en cola `PENDING`.
-   * **Sub-Agente Threat Hunter (`hunter_agent.py`):** Correlaciona historial temporal por IP, detecta *beaconing* C2 y reconstruye cadenas de ataque multi-fase.
-   * **Gobierno Human-in-the-Loop (`src/enforcement/firewall.py` + `src/ui/app.py`):** Bloquea cualquier acción autónoma sobre infraestructura crítica (`whitelist_ips`) y exige aprobación explícita del operador antes de aplicar reglas de firewall (modo `SIMULATED` por defecto).
+> **Documentación Técnica Completa:** Consulta la memoria arquitectónica en [`docs/Aegis_Local_SOC_Arquitectura_y_Guia.pdf`](docs/Aegis_Local_SOC_Arquitectura_y_Guia.pdf).
 
 ---
 
-## 2. Estructura del Repositorio
+## Arquitectura Híbrida en Dos Etapas (ML + Agentes Locales)
 
-| Ruta | Responsabilidad |
-|---|---|
-| `config/settings.yaml` | Parámetros de red, umbrales ML, selector multi-motor LLM, retención RGPD y modo `SIMULATED`. |
-| `src/db/` | Esquema SQLite en modo **WAL** (`alerts` y `proposed_actions`) y contratos tipados **Pydantic v2**. |
-| `src/sensor/` | Lectura offline `.pcap` (Scapy), captura en vivo (`tshark`) y extractor de 8 features. |
-| `src/ml/` | Entrenamiento (`trainer.py`), detector híbrido (`detector.py`) y motor de reglas MITRE (`rules_engine.py`). |
-| `src/agents/` | Fábrica multi-motor, herramientas con guardarraíles, triaje Tier-1, copiloto SOC y *Threat Hunter*. |
-| `src/enforcement/` | Ejecutor SOAR auditado con doble salvaguarda (`SIMULATED` / `ACTIVE`). |
-| `src/ui/app.py` | Consola táctica multi-cliente en **Streamlit** con KPIs, aprobación de bloqueos y exportación ENS. |
-| `scripts/` | Generador de `.pcap` reproducible, simulador **Purple Team** y exportador de informes **ENS**. |
-| `tests/` | Suite automatizada de **18 tests unitarios y E2E** con `pytest`. |
+Analizar cada paquete de red directamente con un LLM es inviable por latencia y consumo de memoria. Aegis Local SOC desacopla la detección estadística del razonamiento semántico:
+
+1. **Etapa 1 — Sensor y Machine Learning Determinista (0 Tokens LLM):**
+   - Captura tráfico en vivo con `tshark` (`src/sensor/live_capture.py`) o ingesta capturas `.pcap` con `Scapy` (`src/sensor/pcap_reader.py`).
+   - Agrupa los flujos en ventanas deslizantes de **10 segundos por IP origen** y calcula **8 características matemáticas** (`src/sensor/feature_extractor.py`).
+   - Un modelo `IsolationForest` (`src/ml/detector.py`) evalúa cada ventana en milisegundos, descartando más del 98 % del tráfico legítimo y persistiendo las anomalías en SQLite (`data/soc.db` en modo `WAL`).
+2. **Etapa 2 — Orquestación Multi-Agente Local (Ollama + PydanticAI):**
+   - El **Agente de Triaje** (`src/agents/triage_agent.py`) procesa las alertas `NEW`, consulta el inventario local (`config/known_devices.json`) e historial de IP mediante herramientas tipadas (`src/agents/tools.py`), clasifica la táctica según **MITRE ATT&CK** (`T1046`, `T1110`, `T1071.004`, `T1048`) y propone reglas de mitigación en estado `PENDING`.
+   - El **Copiloto SOC** (`src/agents/assistant_agent.py`) permite interrogar el estado de la red en lenguaje natural usando `qwen2.5:7b` en local (`http://127.0.0.1:11434/v1`).
+3. **Etapa 3 — Contención Human-in-the-Loop (HITL) y Auditoría ENS:**
+   - La consola web (`src/ui/app.py`) ofrece control de acceso RBAC (`PBKDF2-HMAC-SHA256` sin contraseñas por defecto), árbol visual *Kill Chain* interactivo, analítica Altair y exportación de evidencias conforme al **ENS (RD 311/2022)** y **RGPD**.
+   - Ninguna regla de firewall (`src/enforcement/firewall.py`) se ejecuta sin aprobación explícita de un **Analista Senior**.
 
 ---
 
-## 3. Instalación y Ejecución Rápida
+## Estructura del Repositorio y Flujo de Datos
 
-### Requisitos Previos
-* **Python 3.12+** y gestor de paquetes **`uv`**.
-* *(Opcional)* **Ollama** ejecutándose en `http://127.0.0.1:11434` con el modelo `qwen2.5:7b` (`ollama pull qwen2.5:7b`), o **vLLM** local.
+| Ruta | Descripción y Responsabilidad Técnica |
+| :--- | :--- |
+| `config/settings.yaml` | Parámetros de subred, ventana temporal (10 s), umbrales ML, modelo Ollama y modo firewall (`SIMULATED` / `ACTIVE`). |
+| `config/known_devices.example.json` | Plantilla pública del inventario local de hosts confiables (gateway, estaciones, NAS). |
+| `docs/Aegis_Local_SOC_Arquitectura_y_Guia.pdf` | Memoria técnica de arquitectura, ingeniería de características y despliegue. |
+| `scripts/generate_demo_pcap.py` | Generador determinista de tráfico mixto (HTTP/DNS legítimo + escaneo SYN + DGA DNS). |
+| `scripts/purple_team_sim.py` | Simulador Purple Team de cadena de ataque completa en 4 fases MITRE ATT&CK. |
+| `scripts/export_incident_report.py` | Exportador de informes ejecutivos de auditoría ENS y trazabilidad SOAR. |
+| `src/db/models.py` y `database.py` | Contratos Pydantic v2 (`FlowWindow`, `AlertRecord`, `TriageReport`) y persistencia SQLite en modo `WAL`. |
+| `src/sensor/` | `pcap_reader.py`, `live_capture.py` (`tshark`) y `feature_extractor.py` (8 métricas + Entropía de Shannon). |
+| `src/ml/` | `trainer.py` (entrenamiento `StandardScaler` + `IsolationForest`) y `detector.py` (inferencia). |
+| `src/agents/` | `llm_provider.py`, `tools.py`, `triage_agent.py`, `assistant_agent.py` y `autonomous_worker.py`. |
+| `src/enforcement/firewall.py` | Ejecutor seguro con lista blanca estricta, modo `SIMULATED` por defecto y soporte `ACTIVE`. |
+| `src/ui/app.py` | Consola web Streamlit con RBAC seguro, tema claro/oscuro, Altair y Kill Chain táctil. |
+| `tests/` | Suite automatizada de 16 pruebas unitarias y de integración E2E con `pytest`. |
 
-### Despliegue y Validación
+---
 
-    # 1. Crear entorno virtual e instalar dependencias
+## Vector de 8 Características Estadísticas (Ventana de 10 s)
+
+| Característica | Tipo | Señal de Amenaza Detectada |
+| :--- | :---: | :--- |
+| `packet_count` | `int` | Volumen total de paquetes por IP origen; detecta inundaciones y ráfagas agresivas. |
+| `byte_count` | `int` | Suma de bytes salientes; identifica exfiltración de datos (`T1048`). |
+| `unique_dst_ips` | `int` | Hosts destino distintos contactados; detecta barridos horizontales de red. |
+| `unique_dst_ports` | `int` | Puertos destino distintos contactados; indicador principal de reconocimiento (`T1046`). |
+| `syn_ack_ratio` | `float` | Relación `TCP_SYN / (TCP_ACK + 1)`; valores `> 5.0` revelan escaneos *TCP SYN Stealth*. |
+| `avg_packet_size` | `float` | Tamaño medio de paquete en bytes; sondas uniformes (~60 B) sugieren *heartbeats* C2. |
+| `dns_query_count` | `int` | Cantidad de peticiones DNS (puerto 53) emitidas en la ventana de 10 segundos. |
+| `max_dns_entropy` | `float` | Entropía de Shannon máxima del subdominio; valores `> 3.8` detectan DGA o túneles DNS (`T1071.004`). |
+
+---
+
+## Instalación y Ejecución Rápida
+
+### 1. Crear entorno virtual e instalar dependencias
+
     uv venv --python 3.12
-    uv sync --extra dev
+    uv sync
 
-    # 2. Inicializar base de datos SQLite (WAL), generar tráfico demo y entrenar Isolation Forest
-    python -m src.db.database
-    python -m scripts.generate_demo_pcap
-    python -m src.ml.trainer
+### 2. Iniciar el motor LLM local (Ollama)
 
-    # 3. Ejecutar simulación Purple Team (4 fases MITRE) y generar Informe Ejecutivo ENS
-    python -m scripts.purple_team_sim --mode replay
-    python -m scripts.export_incident_report
+    ollama serve
+    ollama pull qwen2.5:7b
 
-    # 4. Lanzar la Consola Táctica Multi-Cliente en Streamlit
-    streamlit run src/ui/app.py
+### 3. Validar la suite de pruebas (16 tests)
 
-    # 5. Ejecutar toda la batería de pruebas automatizadas (18 tests)
     pytest -v
 
+### 4. Lanzar la Consola Visual SOC
+
+    streamlit run src/ui/app.py
+
+> En el primer inicio, la pantalla de autenticación te guiará para crear tu cuenta de **Analista Senior** o **Auditor** (cifrada localmente con `PBKDF2-HMAC-SHA256`, sin contraseñas predeterminadas).
+
 ---
 
-## 4. Alineación Normativa (ENS RD 311/2022 y RGPD)
+## Operación en Red Real (Live Capture y Firewall Activo)
 
-* **`[op.mon.1]` Detección de intrusiones:** Detección continua híbrida (estadística + firmas MITRE ATT&CK).
-* **`[op.mon.2]` Sistema de métricas e indicadores:** Consolidación de severidad, tasa *Zero-Touch Tier-1* y cola de respuesta en SQLite WAL.
-* **`[op.exp.8]` Registro de la actividad y control de cambios:** Ningún bloqueo se ejecuta sin firma humana previa (`approval_status='PENDING'`) ni sobre activos en `whitelist_ips`.
-* **Privacidad desde el diseño (RGPD):** Procesamiento sobre metadatos agregados de flujo, purga automática por retención configurable e inferencia 100 % local sin fuga de telemetría a terceros.
+- **Sniffing en vivo (`tshark`):** Ajusta `network.interface` en `config/settings.yaml` (ej. `Wi-Fi` o `eth0`) y ejecuta `python -m src.sensor.live_capture` para analizar tráfico real en ventanas de 10 segundos.
+- **Mitigación real en Firewall:** Por seguridad, `enforcement.mode` está fijado en `"SIMULATED"`. Para aplicar bloqueos reales en el cortafuegos del sistema operativo al pulsar *Aprobar y Aplicar*, cambia `enforcement.mode` a `"ACTIVE"` en `config/settings.yaml` y ejecuta Streamlit con permisos de administrador.
