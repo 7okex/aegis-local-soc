@@ -26,6 +26,7 @@ class SOCDependencies:
     db_path: str = "data/soc.db"
     known_devices_path: str = "config/known_devices.json"
     whitelist_ips: tuple[str, ...] = DEFAULT_WHITELIST_IPS
+    audit_enabled: bool = True
 
 
 def load_soc_settings(config_path: str | Path = DEFAULT_CONFIG_PATH) -> dict[str, Any]:
@@ -58,6 +59,7 @@ def load_soc_dependencies(config_path: str | Path = DEFAULT_CONFIG_PATH) -> SOCD
     settings = load_soc_settings(config_path)
     db_cfg = settings.get("database", {})
     net_cfg = settings.get("network", {})
+    comp_cfg = settings.get("compliance", {})
 
     raw_whitelist = net_cfg.get("whitelist_ips", list(DEFAULT_WHITELIST_IPS))
     whitelist = tuple(str(ip).strip() for ip in raw_whitelist if str(ip).strip())
@@ -66,6 +68,7 @@ def load_soc_dependencies(config_path: str | Path = DEFAULT_CONFIG_PATH) -> SOCD
         db_path=str(db_cfg.get("db_path", "data/soc.db")),
         known_devices_path=str(db_cfg.get("known_devices_path", "config/known_devices.json")),
         whitelist_ips=whitelist or DEFAULT_WHITELIST_IPS,
+        audit_enabled=bool(comp_cfg.get("audit_enabled", True)),
     )
 
 

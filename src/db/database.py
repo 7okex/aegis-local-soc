@@ -5,7 +5,7 @@ from __future__ import annotations
 import sqlite3
 from collections.abc import Iterator
 from contextlib import contextmanager
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
 
@@ -42,9 +42,20 @@ CREATE TABLE IF NOT EXISTS proposed_actions (
     executed_at TEXT
 );
 
+CREATE TABLE IF NOT EXISTS audit_log (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    timestamp TEXT NOT NULL,
+    actor TEXT NOT NULL,
+    event_type TEXT NOT NULL,
+    target_ip TEXT,
+    details TEXT NOT NULL
+);
+
 CREATE INDEX IF NOT EXISTS idx_alerts_status ON alerts(status);
 CREATE INDEX IF NOT EXISTS idx_alerts_src_ip ON alerts(src_ip);
 CREATE INDEX IF NOT EXISTS idx_proposed_actions_status ON proposed_actions(approval_status);
+CREATE INDEX IF NOT EXISTS idx_audit_log_timestamp ON audit_log(timestamp);
+CREATE INDEX IF NOT EXISTS idx_audit_log_event_type ON audit_log(event_type);
 """
 
 
@@ -206,6 +217,79 @@ def update_action_approval(
     """
     with get_connection(db_path) as conn:
         conn.execute(sql, (approval_status, executed_at, action_id))
+
+
+def insert_audit_log(
+    actor: str,
+    event_type: str,
+    details: str,
+    target_ip: str | None = None,
+    db_path: str = DEFAULT_DB_PATH,
+    timestamp: str | None = None,
+) -> int:
+    """Registra un evento de auditoría ENS/RGPD en `audit_log` mediante SQL parametrizado."""
+    event_ts = timestamp or datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    sql = """
+        INSERT INTO audit_log (timestamp, actor, event_type, target_ip, details)
+        VALUES (?, ?, ?, ?, ?)
+    """
+    with get_connection(db_path) as conn:
+        cursor = conn.execute(
+            sql,
+            (event_ts, actor.strip(), event_type.strip(), target_ip, details.strip()),
+        )
+        assert cursor.lastrowid is not None
+        return int(cursor.lastrowid)
+
+
+def fetch_audit_logs(
+    db_path: str = DEFAULT_DB_PATH,
+    limit: int = 100,
+) -> list[dict[str, Any]]:
+    """Consulta registros recientes de `audit_log` ordenados del más reciente al más antiguo."""
+    safe_limit = max(1, min(int(limit), 1000))
+    with get_connection(db_path) as conn:
+        rows = conn.execute(
+            "SELECT * FROM audit_log ORDER BY id DESC LIMIT ?",
+            (safe_limit,),
+        ).fetchall()
+        return [dict(r) for r in rows]
+
+
+def purge_expired_records(
+    retention_days: int = 30,
+    db_path: str = DEFAULT_DB_PATH,
+) -> dict[str, int]:
+    """Elimina registros expirados de SQLite respetando integridad referencial (principio RGPD)."""
+    if retention_days < 0:
+        raise ValueError("retention_days debe ser mayor o igual que 0.")
+
+    cutoff_dt = datetime.now(timezone.utc) - timedelta(days=int(retention_days))
+    cutoff_iso = cutoff_dt.strftime("%Y-%m-%dT%H:%M:%SZ")
+
+    with get_connection(db_path) as conn:
+        del_actions = conn.execute(
+            """
+            DELETE FROM proposed_actions
+            WHERE created_at < ?
+               OR alert_id IN (SELECT id FROM alerts WHERE timestamp < ?)
+            """,
+            (cutoff_iso, cutoff_iso),
+        ).rowcount
+        del_alerts = conn.execute(
+            "DELETE FROM alerts WHERE timestamp < ?",
+            (cutoff_iso,),
+        ).rowcount
+        del_audit = conn.execute(
+            "DELETE FROM audit_log WHERE timestamp < ?",
+            (cutoff_iso,),
+        ).rowcount
+
+    return {
+        "proposed_actions": int(del_actions or 0),
+        "alerts": int(del_alerts or 0),
+        "audit_log": int(del_audit or 0),
+    }
 
 
 if __name__ == "__main__":
