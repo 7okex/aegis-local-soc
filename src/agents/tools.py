@@ -11,7 +11,7 @@ from typing import Any
 from pydantic_ai import RunContext
 
 from src.agents.llm_provider import SOCDependencies
-from src.db.database import get_connection, insert_proposed_action
+from src.db.database import get_connection, insert_audit_log, insert_proposed_action
 from src.db.models import ActionProposal
 
 _VALID_ACTION_TYPES = frozenset({"BLOCK_IP", "RATE_LIMIT", "MONITOR_ONLY"})
@@ -241,6 +241,14 @@ def record_pending_proposal(
 
     protected, protection_reason = _is_protected_target(normalized_ip, deps)
     if protected:
+        if deps.audit_enabled:
+            insert_audit_log(
+                actor="triage_agent",
+                event_type="WHITELIST_BLOCKED",
+                target_ip=normalized_ip,
+                details=f"alert_id={alert_id} action_type={normalized_action}: {protection_reason}",
+                db_path=deps.db_path,
+            )
         return f"RECHAZADO POR POLÍTICA DE SEGURIDAD: {protection_reason} No se registró propuesta."
 
     clean_reason = reason.strip()
@@ -283,6 +291,17 @@ def record_pending_proposal(
         approval_status="PENDING",
     )
     proposal_id = insert_proposed_action(proposal, db_path=deps.db_path)
+    if deps.audit_enabled:
+        insert_audit_log(
+            actor="triage_agent",
+            event_type="PROPOSAL_CREATED",
+            target_ip=normalized_ip,
+            details=(
+                f"proposal_id={proposal_id}, alert_id={alert_id}, "
+                f"action_type={normalized_action}, command_preview='{command_preview}'"
+            ),
+            db_path=deps.db_path,
+        )
     return (
         f"PROPUESTA REGISTRADA (approval_status='PENDING', NO EJECUTADA): "
         f"proposal_id={proposal_id}, alert_id={alert_id}, action_type={normalized_action}, "

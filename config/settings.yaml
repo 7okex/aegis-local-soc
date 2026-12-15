@@ -27,3 +27,7 @@ database:
 enforcement:
   mode: "SIMULATED"  # Valores permitidos: SIMULATED | ACTIVE (requiere aprobación humana previa)
   firewall_backend: "ufw"
+
+compliance:
+  retention_days: 30
+  audit_enabled: true
