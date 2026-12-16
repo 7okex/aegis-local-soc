@@ -380,6 +380,215 @@ def _parse_args() -> argparse.Namespace:
     return parser.parse_args()
 
 
+
+
+# ---------------------------------------------------------------------------
+# FASE 3 (ETAPA 11): SENSOR EN VIVO (VENTANAS 10S + ENTROPÍA DNS + CTI + WEBHOOK)
+# ---------------------------------------------------------------------------
+from collections import Counter as _Counter, defaultdict as _defaultdict
+from datetime import datetime as _dt, timezone as _tz
+import json as _json
+import math as _math
+from pathlib import Path as _Path
+import shutil as _shutil
+import sqlite3 as _sqlite3
+import subprocess as _subprocess
+import time as _time
+from typing import Any as _Any
+
+from src.alerts.notifier import send_webhook_alert as _send_webhook_alert
+from src.cti.enricher import enrich_ip as _enrich_ip
+from src.db.models import FlowWindow as _FlowWindow
+from src.ml.rules_engine import (
+    combine_hybrid_score as _combine_hybrid_score,
+    evaluate_rules as _evaluate_rules,
+)
+
+
+def compute_shannon_entropy(text: str) -> float:
+    """Calcula entropía de Shannon (bits) para detectar subdominios DGA o túneles DNS."""
+    clean = (text or "").strip().lower()
+    if not clean:
+        return 0.0
+    counts = _Counter(clean)
+    length = len(clean)
+    return round(-sum((c / length) * _math.log2(c / length) for c in counts.values()), 4)
+
+
+def aggregate_packets_to_windows(
+    packets: list[dict[str, _Any]],
+    window_start: str,
+    window_end: str,
+) -> list[_FlowWindow]:
+    """Agrupa paquetes crudos por IP de origen en objetos FlowWindow de 8 métricas."""
+    grouped: dict[str, list[dict[str, _Any]]] = _defaultdict(list)
+    for pkt in packets:
+        src = str(pkt.get("src_ip") or "").strip()
+        if src:
+            grouped[src].append(pkt)
+
+    windows: list[_FlowWindow] = []
+    for src_ip, pkts in grouped.items():
+        pkt_count = len(pkts)
+        byte_count = sum(int(p.get("length", 60) or 60) for p in pkts)
+        dst_ips = {str(p.get("dst_ip")) for p in pkts if p.get("dst_ip")}
+        dst_ports = {int(p.get("dst_port")) for p in pkts if p.get("dst_port") is not None}
+        syn_count = sum(
+            1 for p in pkts if str(p.get("tcp_flags", "")).upper() in {"S", "SYN", "0x0002", "2"}
+        )
+        ack_count = sum(
+            1
+            for p in pkts
+            if "A" in str(p.get("tcp_flags", "")).upper()
+            or str(p.get("tcp_flags", "")) in {"0x0010", "16"}
+        )
+        syn_ack_ratio = round(syn_count / max(ack_count, 1), 3)
+        avg_pkt_size = round(byte_count / max(pkt_count, 1), 2)
+
+        dns_queries = [str(p.get("dns_qry") or "") for p in pkts if p.get("dns_qry")]
+        max_ent = max((compute_shannon_entropy(q.split(".")[0]) for q in dns_queries), default=0.0)
+        dst_sample = next(iter(dst_ips), "0.0.0.0")
+
+        windows.append(
+            _FlowWindow(
+                window_start=window_start,
+                window_end=window_end,
+                src_ip=src_ip,
+                dst_ip_sample=dst_sample,
+                packet_count=pkt_count,
+                byte_count=byte_count,
+                unique_dst_ips=max(len(dst_ips), 1),
+                unique_dst_ports=max(len(dst_ports), 1),
+                syn_ack_ratio=syn_ack_ratio,
+                avg_packet_size=avg_pkt_size,
+                dns_query_count=len(dns_queries),
+                max_dns_entropy=max_ent,
+            )
+        )
+    return windows
+
+
+def _score_window_ml(window: _FlowWindow, model_path: str = "models/isolation_forest.joblib") -> float:
+    """Evalúa score de anomalía con IsolationForest entrenado o baseline estadístico."""
+    mfile = _Path(model_path)
+    if mfile.is_file():
+        try:
+            import joblib
+            import numpy as np
+
+            clf = joblib.load(mfile)
+            feats = window.to_feature_dict()
+            vec = np.array(
+                [[
+                    feats["packet_count"],
+                    feats["byte_count"],
+                    feats["unique_dst_ips"],
+                    feats["unique_dst_ports"],
+                    feats["syn_ack_ratio"],
+                    feats["avg_packet_size"],
+                    feats["dns_query_count"],
+                    feats["max_dns_entropy"],
+                ]],
+                dtype=float,
+            )
+            return float(clf.decision_function(vec)[0])
+        except Exception:
+            pass
+
+    if window.unique_dst_ports >= 20 or window.max_dns_entropy >= 3.6 or window.packet_count >= 250:
+        return -0.25
+    return 0.12
+
+
+def process_packet_batch(
+    packets: list[dict[str, _Any]],
+    db_path: str = "data/soc.db",
+    window_start: str | None = None,
+    window_end: str | None = None,
+    anomaly_threshold: float = -0.05,
+) -> dict[str, _Any]:
+    """Procesa un lote de paquetes de 10s, detecta anomalías, enriquece CTI y persiste en SQLite."""
+    from src.ui.app import ensure_schema
+
+    ensure_schema(db_path)
+    now_iso = _dt.now(_tz.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    w_start = window_start or now_iso
+    w_end = window_end or now_iso
+
+    windows = aggregate_packets_to_windows(packets, w_start, w_end)
+    alerts_created = 0
+    critical_notified = 0
+
+    with _sqlite3.connect(db_path) as conn:
+        cols = {row[1] for row in conn.execute("PRAGMA table_info(alerts)").fetchall()}
+        for win in windows:
+            matches = _evaluate_rules(win)
+            raw_ml = _score_window_ml(win)
+            hybrid_score = _combine_hybrid_score(raw_ml, matches)
+            cti_src = _enrich_ip(win.src_ip, db_path=db_path, allow_external_lookup=False)
+            cti_dst = _enrich_ip(win.dst_ip_sample, db_path=db_path, allow_external_lookup=False)
+            cti_hit = cti_src if cti_src.get("malicious") else (cti_dst if cti_dst.get("malicious") else None)
+
+            if hybrid_score <= anomaly_threshold or matches or cti_hit:
+                feats = dict(win.to_feature_dict())
+                feats["matched_rules"] = [m.to_dict() for m in matches]
+                if cti_hit:
+                    feats["cti_hit"] = cti_hit
+
+                sev = "CRITICAL" if (cti_hit or hybrid_score <= -0.35) else ("HIGH" if matches else "MEDIUM")
+                mitre = (
+                    matches[0].mitre_technique
+                    if matches
+                    else ("T1071 - C2 Known Malicious IP" if cti_hit else "T1046 - Network Anomaly")
+                )
+                summary = (
+                    f"[LIVE SENSOR] {win.src_ip} -> {win.dst_ip_sample} | "
+                    f"pkts={win.packet_count}, ports={win.unique_dst_ports}, dns_ent={win.max_dns_entropy}"
+                )
+                if cti_hit:
+                    summary = f"[CTI HIT: {cti_hit['source']} | Score {cti_hit['confidence_score']}/100] {summary}"
+
+                payload: dict[str, _Any] = {
+                    "created_at": now_iso,
+                    "timestamp": w_end,
+                    "window_start": w_start,
+                    "window_end": w_end,
+                    "src_ip": win.src_ip,
+                    "dst_ip_sample": win.dst_ip_sample,
+                    "anomaly_score": round(hybrid_score, 4),
+                    "features_json": _json.dumps(feats),
+                    "status": "NEW",
+                    "severity": sev,
+                    "mitre_technique": mitre,
+                    "agent_summary": summary,
+                }
+                valid_payload = {k: v for k, v in payload.items() if k in cols}
+                sql_cols = ", ".join(valid_payload.keys())
+                sql_vals = ", ".join("?" for _ in valid_payload)
+                conn.execute(f"INSERT INTO alerts ({sql_cols}) VALUES ({sql_vals})", tuple(valid_payload.values()))
+                alerts_created += 1
+
+                if sev == "CRITICAL":
+                    notif = _send_webhook_alert(
+                        title="Amenaza Crítica Detectada por Sensor en Vivo",
+                        message=summary,
+                        severity="CRITICAL",
+                        src_ip=win.src_ip,
+                        mitre_technique=mitre,
+                        db_path=db_path,
+                    )
+                    if notif.get("sent"):
+                        critical_notified += 1
+
+        conn.commit()
+
+    return {
+        "windows_evaluated": len(windows),
+        "alerts_created": alerts_created,
+        "critical_notified": critical_notified,
+    }
+
+
 if __name__ == "__main__":
     args = _parse_args()
     try:

@@ -116,6 +116,40 @@ def build_ens_markdown_report(
         "",
     ])
 
+
+    conn_h = sqlite3.connect(db_path, timeout=10.0)
+    try:
+        conn_h.row_factory = sqlite3.Row
+        has_hf = conn_h.execute(
+            "SELECT name FROM sqlite_master WHERE type='table' AND name='hunt_findings'"
+        ).fetchone()
+        hf_rows = (
+            conn_h.execute(
+                "SELECT id, hunt_type, suspect_ip, target_ip, beacon_count, "
+                "mean_interval_sec, cv_jitter, mitre_technique, confidence "
+                "FROM hunt_findings ORDER BY id DESC LIMIT 25"
+            ).fetchall()
+            if has_hf
+            else []
+        )
+    finally:
+        conn_h.close()
+
+    if hf_rows:
+        lines.extend([
+            "### Hallazgos Proactivos de Caza (C2 Beaconing y Exfiltración DNS)",
+            "",
+            "| ID | Tipo de Caza | IP Sospechosa | Destino | Pulsos | Intervalo (s) | CV Jitter | Técnica MITRE | Confianza |",
+            "|---|---|---|---|---|---|---|---|---|",
+        ])
+        for hf in hf_rows:
+            lines.append(
+                f"| {hf['id']} | `{hf['hunt_type']}` | `{hf['suspect_ip']}` | `{hf['target_ip']}` | "
+                f"{hf['beacon_count']} | {hf['mean_interval_sec']} | {hf['cv_jitter']} | "
+                f"{hf['mitre_technique']} | **{hf['confidence']}** |"
+            )
+        lines.append("")
+
     top_ips = [ip for ip, _ in ip_counts.most_common(3)]
     if top_ips:
         for ip in top_ips:
