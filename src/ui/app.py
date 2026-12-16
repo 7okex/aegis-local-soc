@@ -1,59 +1,48 @@
+"""Consola Operativa Aegis SOC — Interfaz de monitoreo, triaje y contención asistida."""
+
 from __future__ import annotations
 
 import asyncio
-from dataclasses import fields, is_dataclass
-from datetime import datetime, timezone
-import hashlib
-import hmac
-import inspect
 import json
-from pathlib import Path
-import secrets
+import os
+import re
 import sqlite3
-from src.agents.hunter_agent import run_proactive_hunt
-from src.cti.enricher import enrich_ip, sync_osint_feeds
+import subprocess
+import tempfile
+from datetime import datetime, timezone
+from pathlib import Path
 from typing import Any
-import urllib.request
 
 import altair as alt
-import numpy as np
 import pandas as pd
-from sklearn.ensemble import IsolationForest
-from sklearn.preprocessing import StandardScaler
 import streamlit as st
+import yaml
 
-st.set_page_config(
-    page_title="AEGIS LOCAL SOC // NEURAL DEFENSE GRID",
-    page_icon="◈",
-    layout="wide",
-    initial_sidebar_state="expanded",
-)
+from src.db.database import init_db
 
-RBAC_FILE = Path("config/rbac_users.json")
-DEFAULT_DBS = {
-    "Sede Central (data/soc.db)": "data/soc.db",
-    "Laboratorio Purple Team (data/purple_team.db)": "data/purple_team.db",
-}
+DEFAULT_DB_PATH = "data/soc.db"
+SETTINGS_PATH = "config/settings.yaml"
+KNOWN_DEVICES_PATH = "config/known_devices.json"
+MODEL_PATH = "data/models/isolation_forest.joblib"
 
 
 # ---------------------------------------------------------------------------
-# 1. PERSISTENCIA SQLITE (WAL) Y CONTRATOS
+# 1. Esquema SQLite compatible y utilidades de persistencia
 # ---------------------------------------------------------------------------
-def _sync_table_columns(conn: sqlite3.Connection, table: str, required_cols: dict[str, str]) -> None:
-    existing = {row[1] for row in conn.execute(f"PRAGMA table_info({table})").fetchall()}
-    for col_name, col_def in required_cols.items():
-        if col_name not in existing:
-            conn.execute(f"ALTER TABLE {table} ADD COLUMN {col_name} {col_def};")
 
 
-def ensure_schema(db_path: str) -> None:
-    Path(db_path).parent.mkdir(parents=True, exist_ok=True)
-    with sqlite3.connect(db_path) as conn:
+def ensure_schema(db_path: str | Path = DEFAULT_DB_PATH) -> None:
+    """Inicializa y migra de forma idempotente el esquema SQLite del SOC."""
+    db_str = str(db_path)
+    Path(db_str).parent.mkdir(parents=True, exist_ok=True)
+
+    with sqlite3.connect(db_str, timeout=10.0) as conn:
         conn.execute("PRAGMA journal_mode=WAL;")
-        conn.executescript(
+        conn.execute(
             """
             CREATE TABLE IF NOT EXISTS alerts (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
+                timestamp TEXT NOT NULL DEFAULT '',
                 created_at TEXT NOT NULL DEFAULT '',
                 window_start TEXT NOT NULL DEFAULT '',
                 window_end TEXT NOT NULL DEFAULT '',
@@ -66,880 +55,208 @@ def ensure_schema(db_path: str) -> None:
                 mitre_technique TEXT,
                 agent_summary TEXT
             );
+            """
+        )
 
+        cols_info = conn.execute("PRAGMA table_info(alerts)").fetchall()
+        ts_col = next((c for c in cols_info if c[1] == "timestamp"), None)
+        if ts_col is not None and int(ts_col[3]) == 1 and ts_col[4] is None:
+            conn.executescript(
+                """
+                ALTER TABLE alerts RENAME TO _alerts_legacy;
+                CREATE TABLE alerts (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    timestamp TEXT NOT NULL DEFAULT '',
+                    created_at TEXT NOT NULL DEFAULT '',
+                    window_start TEXT NOT NULL DEFAULT '',
+                    window_end TEXT NOT NULL DEFAULT '',
+                    src_ip TEXT NOT NULL DEFAULT '0.0.0.0',
+                    dst_ip_sample TEXT,
+                    anomaly_score REAL NOT NULL DEFAULT 0.0,
+                    features_json TEXT NOT NULL DEFAULT '{}',
+                    status TEXT NOT NULL DEFAULT 'NEW',
+                    severity TEXT,
+                    mitre_technique TEXT,
+                    agent_summary TEXT
+                );
+                INSERT INTO alerts (id, timestamp, src_ip, dst_ip_sample, anomaly_score, features_json, status, severity, mitre_technique, agent_summary)
+                SELECT id, COALESCE(timestamp, ''), src_ip, dst_ip_sample, anomaly_score, features_json, status, severity, mitre_technique, agent_summary
+                FROM _alerts_legacy;
+                DROP TABLE _alerts_legacy;
+                """
+            )
+
+        existing_alert_cols = {
+            r[1] for r in conn.execute("PRAGMA table_info(alerts)").fetchall()
+        }
+        for col, col_type in {
+            "timestamp": "TEXT NOT NULL DEFAULT ''",
+            "created_at": "TEXT NOT NULL DEFAULT ''",
+            "window_start": "TEXT NOT NULL DEFAULT ''",
+            "window_end": "TEXT NOT NULL DEFAULT ''",
+            "dst_ip_sample": "TEXT",
+            "anomaly_score": "REAL NOT NULL DEFAULT 0.0",
+            "features_json": "TEXT NOT NULL DEFAULT '{}'",
+            "status": "TEXT NOT NULL DEFAULT 'NEW'",
+            "severity": "TEXT",
+            "mitre_technique": "TEXT",
+            "agent_summary": "TEXT",
+        }.items():
+            if col not in existing_alert_cols:
+                conn.execute(f"ALTER TABLE alerts ADD COLUMN {col} {col_type};")
+
+        conn.execute(
+            """
+            CREATE TRIGGER IF NOT EXISTS trg_alerts_sync_timestamps
+            AFTER INSERT ON alerts
+            BEGIN
+                UPDATE alerts
+                SET timestamp = COALESCE(NULLIF(NEW.timestamp, ''), NULLIF(NEW.created_at, ''), NULLIF(NEW.window_start, ''), strftime('%Y-%m-%dT%H:%M:%SZ', 'now')),
+                    created_at = COALESCE(NULLIF(NEW.created_at, ''), NULLIF(NEW.timestamp, ''), NULLIF(NEW.window_start, ''), strftime('%Y-%m-%dT%H:%M:%SZ', 'now'))
+                WHERE id = NEW.id;
+            END;
+            """
+        )
+
+        conn.execute(
+            """
             CREATE TABLE IF NOT EXISTS proposed_actions (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
-                alert_id INTEGER NOT NULL,
+                alert_id INTEGER,
                 created_at TEXT NOT NULL DEFAULT '',
                 action_type TEXT NOT NULL DEFAULT 'BLOCK_IP',
                 target_ip TEXT NOT NULL DEFAULT '0.0.0.0',
                 command_preview TEXT NOT NULL DEFAULT '',
                 rationale TEXT NOT NULL DEFAULT '',
                 approval_status TEXT NOT NULL DEFAULT 'PENDING',
-                reviewed_by TEXT,
-                reviewed_at TEXT
+                executed_at TEXT
             );
             """
         )
-        _sync_table_columns(
-            conn,
-            "alerts",
-            {
-                "created_at": "TEXT DEFAULT ''",
-                "window_start": "TEXT DEFAULT ''",
-                "window_end": "TEXT DEFAULT ''",
-                "src_ip": "TEXT DEFAULT '0.0.0.0'",
-                "dst_ip_sample": "TEXT",
-                "anomaly_score": "REAL DEFAULT 0.0",
-                "features_json": "TEXT DEFAULT '{}'",
-                "status": "TEXT DEFAULT 'NEW'",
-                "severity": "TEXT",
-                "mitre_technique": "TEXT",
-                "agent_summary": "TEXT",
-            },
+        existing_act_cols = {
+            r[1] for r in conn.execute("PRAGMA table_info(proposed_actions)").fetchall()
+        }
+        for col, col_type in {
+            "command_preview": "TEXT DEFAULT ''",
+            "rationale": "TEXT DEFAULT ''",
+            "firewall_command": "TEXT DEFAULT ''",
+            "justification": "TEXT DEFAULT ''",
+            "reviewed_by": "TEXT",
+            "reviewed_at": "TEXT",
+            "executed_at": "TEXT",
+        }.items():
+            if col not in existing_act_cols:
+                conn.execute(f"ALTER TABLE proposed_actions ADD COLUMN {col} {col_type};")
+
+        conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS audit_log (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                timestamp TEXT NOT NULL,
+                actor TEXT NOT NULL,
+                event_type TEXT NOT NULL,
+                target_ip TEXT,
+                details TEXT
+            );
+            """
         )
-        _sync_table_columns(
-            conn,
-            "proposed_actions",
-            {
-                "alert_id": "INTEGER DEFAULT 0",
-                "created_at": "TEXT DEFAULT ''",
-                "action_type": "TEXT DEFAULT 'BLOCK_IP'",
-                "target_ip": "TEXT DEFAULT '0.0.0.0'",
-                "command_preview": "TEXT DEFAULT ''",
-                "rationale": "TEXT DEFAULT ''",
-                "approval_status": "TEXT DEFAULT 'PENDING'",
-                "reviewed_by": "TEXT",
-                "reviewed_at": "TEXT",
-            },
+        conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS hunt_findings (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                created_at TEXT NOT NULL,
+                hunt_type TEXT NOT NULL,
+                suspect_ip TEXT NOT NULL,
+                target_ip TEXT NOT NULL,
+                beacon_count INTEGER NOT NULL DEFAULT 0,
+                mean_interval_sec REAL NOT NULL DEFAULT 0.0,
+                cv_jitter REAL NOT NULL DEFAULT 1.0,
+                mitre_technique TEXT NOT NULL,
+                confidence TEXT NOT NULL DEFAULT 'HIGH',
+                hypothesis_summary TEXT NOT NULL
+            );
+            """
         )
         conn.commit()
 
-
-def _insert_row_adaptive(conn: sqlite3.Connection, table: str, payload: dict[str, Any]) -> int:
-    cols_info = conn.execute(f"PRAGMA table_info({table})").fetchall()
-    row_data: dict[str, Any] = {}
-    fallback_ts = str(payload.get("created_at") or datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"))
-    for _, col_name, col_type, notnull, dflt_val, pk in cols_info:
-        if pk:
-            continue
-        if col_name in payload:
-            row_data[col_name] = payload[col_name]
-        elif notnull and dflt_val is None:
-            ctype = (col_type or "").upper()
-            if "INT" in ctype or "REAL" in ctype or "NUM" in ctype:
-                row_data[col_name] = 0
-            elif "TIME" in col_name.lower() or "DATE" in col_name.lower():
-                row_data[col_name] = fallback_ts
-            else:
-                row_data[col_name] = ""
-    cols_sql = ", ".join(row_data.keys())
-    placeholders = ", ".join("?" for _ in row_data)
-    cur = conn.execute(f"INSERT INTO {table} ({cols_sql}) VALUES ({placeholders})", tuple(row_data.values()))
-    return int(cur.lastrowid)
+    init_db(db_str)
 
 
-def load_alerts(db_path: str) -> list[dict[str, Any]]:
+def load_settings() -> dict[str, Any]:
+    path = Path(SETTINGS_PATH)
+    if path.is_file():
+        with path.open("r", encoding="utf-8") as fh:
+            return yaml.safe_load(fh) or {}
+    return {}
+
+
+def _log_audit(db_path: str, actor: str, event_type: str, target_ip: str, details: str) -> None:
     ensure_schema(db_path)
-    with sqlite3.connect(db_path) as conn:
-        conn.row_factory = sqlite3.Row
-        rows = conn.execute("SELECT * FROM alerts ORDER BY id DESC").fetchall()
-        return [dict(r) for r in rows]
-
-
-def load_actions(db_path: str) -> list[dict[str, Any]]:
-    ensure_schema(db_path)
-    with sqlite3.connect(db_path) as conn:
-        conn.row_factory = sqlite3.Row
-        rows = conn.execute("SELECT * FROM proposed_actions ORDER BY id DESC").fetchall()
-        return [dict(r) for r in rows]
-
-
-def log_telemetry(msg: str) -> None:
-    logs = st.session_state.setdefault("telemetry_logs", [])
-    ts = datetime.now(timezone.utc).strftime("%H:%M:%S")
-    logs.insert(0, f"[{ts} UTC] {msg}")
-    del logs[25:]
-
-
-# ---------------------------------------------------------------------------
-# 2. SEGURIDAD RBAC (PBKDF2-HMAC-SHA256 SIN CREDENCIALES POR DEFECTO)
-# ---------------------------------------------------------------------------
-def hash_password(password: str, salt_hex: str | None = None) -> tuple[str, str]:
-    salt = bytes.fromhex(salt_hex) if salt_hex else secrets.token_bytes(16)
-    digest = hashlib.pbkdf2_hmac("sha256", password.encode("utf-8"), salt, 120_000)
-    return salt.hex(), digest.hex()
-
-
-def verify_password(password: str, salt_hex: str, expected_hex: str) -> bool:
-    _, actual_hex = hash_password(password, salt_hex)
-    return hmac.compare_digest(actual_hex, expected_hex)
-
-
-def load_rbac_users() -> dict[str, dict[str, str]]:
-    if not RBAC_FILE.is_file():
-        return {}
-    try:
-        data = json.loads(RBAC_FILE.read_text(encoding="utf-8"))
-        return data if isinstance(data, dict) else {}
-    except Exception:
-        return {}
-
-
-def save_rbac_user(username: str, full_name: str, role: str, password: str) -> None:
-    RBAC_FILE.parent.mkdir(parents=True, exist_ok=True)
-    users = load_rbac_users()
-    salt_hex, hash_hex = hash_password(password)
-    users[username.strip().lower()] = {
-        "username": username.strip().lower(),
-        "full_name": full_name.strip(),
-        "role": role,
-        "salt": salt_hex,
-        "password_hash": hash_hex,
-    }
-    RBAC_FILE.write_text(json.dumps(users, indent=2, ensure_ascii=False), encoding="utf-8")
-
-
-# ---------------------------------------------------------------------------
-# 3. SALUD OLLAMA Y CONSTRUCCIÓN DE DEPENDENCIAS AGÉNTICAS
-# ---------------------------------------------------------------------------
-def check_ollama_online() -> tuple[bool, list[str]]:
-    try:
-        req = urllib.request.Request("http://127.0.0.1:11434/api/tags", method="GET")
-        with urllib.request.urlopen(req, timeout=1.2) as resp:
-            payload = json.loads(resp.read().decode("utf-8"))
-            models = [m.get("name", "") for m in payload.get("models", [])]
-            return True, models
-    except Exception:
-        return False, []
-
-
-def build_agent_deps(db_path: str) -> Any:
-    try:
-        from src.agents import tools as tools_mod
-
-        deps_cls = getattr(tools_mod, "AgentDeps", None)
-        if deps_cls is None:
-            return {"db_path": db_path}
-        kwargs: dict[str, Any] = {}
-        if is_dataclass(deps_cls):
-            for f in fields(deps_cls):
-                if f.name == "db_path":
-                    kwargs["db_path"] = db_path
-                elif f.name == "known_devices_path":
-                    kwargs["known_devices_path"] = (
-                        "config/known_devices.json"
-                        if Path("config/known_devices.json").is_file()
-                        else "config/known_devices.example.json"
-                    )
-                elif f.name == "settings_path":
-                    kwargs["settings_path"] = "config/settings.yaml"
-        else:
-            sig = inspect.signature(deps_cls)
-            if "db_path" in sig.parameters:
-                kwargs["db_path"] = db_path
-        return deps_cls(**kwargs)
-    except Exception:
-        return {"db_path": db_path}
-
-
-# ---------------------------------------------------------------------------
-# 4. PIPELINE OPERATIVO EN VIVO (ETAPA 1 ML + ETAPA 2 AGENTES + KILL CHAIN)
-# ---------------------------------------------------------------------------
-def run_stage1_ml_pcap(db_path: str) -> int:
-    ensure_schema(db_path)
-    from scripts.generate_demo_pcap import build_demo_pcap
-    from src.sensor import pcap_reader
-    from src.sensor.feature_extractor import extract_flow_windows
-
-    pcap_file = Path("data/sample_pcaps/demo_mixed.pcap")
-    if not pcap_file.is_file():
-        pcap_file = Path(build_demo_pcap(str(pcap_file)))
-
-    reader_fn = None
-    for fn_name in ("load_pcap_packets", "read_pcap", "parse_pcap", "ingest_pcap_file"):
-        if hasattr(pcap_reader, fn_name):
-            reader_fn = getattr(pcap_reader, fn_name)
-            break
-
-    if reader_fn is not None:
-        packets = reader_fn(str(pcap_file))
-    else:
-        from scapy.all import DNS, DNSQR, IP, TCP, UDP, rdpcap
-
-        raw_pkts = rdpcap(str(pcap_file))
-        packets = []
-        for pkt in raw_pkts:
-            if IP in pkt:
-                proto = "TCP" if TCP in pkt else ("UDP" if UDP in pkt else "OTHER")
-                sport = int(pkt[TCP].sport) if TCP in pkt else (int(pkt[UDP].sport) if UDP in pkt else 0)
-                dport = int(pkt[TCP].dport) if TCP in pkt else (int(pkt[UDP].dport) if UDP in pkt else 0)
-                flags = str(pkt[TCP].flags) if TCP in pkt else ""
-                dns_q = None
-                if DNS in pkt and DNSQR in pkt and pkt[DNSQR].qname:
-                    dns_q = pkt[DNSQR].qname.decode("utf-8", errors="ignore").rstrip(".")
-                packets.append(
-                    {
-                        "timestamp": float(pkt.time),
-                        "src_ip": str(pkt[IP].src),
-                        "dst_ip": str(pkt[IP].dst),
-                        "protocol": proto,
-                        "src_port": sport,
-                        "dst_port": dport,
-                        "tcp_flags": flags,
-                        "length": len(pkt),
-                        "dns_query": dns_q,
-                    }
-                )
-
-    windows = extract_flow_windows(packets, window_seconds=10)
-    if not windows:
-        log_telemetry("STAGE_1_ML // Sin ventanas extraidas del PCAP.")
-        return 0
-
-    feature_keys = [
-        "packet_count",
-        "byte_count",
-        "unique_dst_ips",
-        "unique_dst_ports",
-        "syn_ack_ratio",
-        "avg_packet_size",
-        "dns_query_count",
-        "max_dns_entropy",
-    ]
-
-    rows_mat = []
-    win_dicts = []
-    for w in windows:
-        wd = w.model_dump() if hasattr(w, "model_dump") else dict(w)
-        win_dicts.append(wd)
-        rows_mat.append([float(wd.get(k, 0.0)) for k in feature_keys])
-
-    X = np.array(rows_mat, dtype=float)
-    scaler = StandardScaler()
-    X_scaled = scaler.fit_transform(X)
-    clf = IsolationForest(n_estimators=100, contamination=0.25, random_state=42)
-    clf.fit(X_scaled)
-    scores = clf.decision_function(X_scaled)
-    preds = clf.predict(X_scaled)
-
     now_iso = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
-    inserted = 0
-    with sqlite3.connect(db_path) as conn:
-        for wd, sc, pr in zip(win_dicts, scores, preds):
-            is_anom = (pr == -1) or (sc < -0.05) or (wd.get("syn_ack_ratio", 0) > 5.0) or (wd.get("max_dns_entropy", 0) > 3.8)
-            if is_anom:
-                feat_payload = {k: wd.get(k, 0) for k in feature_keys}
-                _insert_row_adaptive(
-                    conn,
-                    "alerts",
-                    {
-                        "created_at": now_iso,
-                        "window_start": str(wd.get("window_start", now_iso)),
-                        "window_end": str(wd.get("window_end", now_iso)),
-                        "src_ip": str(wd.get("src_ip", "0.0.0.0")),
-                        "dst_ip_sample": str(wd.get("dst_ip_sample", "192.168.1.1")),
-                        "anomaly_score": round(float(sc), 4),
-                        "features_json": json.dumps(feat_payload),
-                        "status": "NEW",
-                    },
-                )
-                inserted += 1
-                log_telemetry(
-                    f"STAGE_1_ML // ANOMALIA DETECTADA src={wd.get('src_ip')} score={sc:.4f} ports={wd.get('unique_dst_ports')} entropy={wd.get('max_dns_entropy')}"
-                )
-        conn.commit()
-    return inserted
-
-
-def _deterministic_triage(alert: dict[str, Any]) -> tuple[str, str, str, str, str]:
-    feats = json.loads(alert.get("features_json") or "{}")
-    ports = float(feats.get("unique_dst_ports", 0))
-    syn_r = float(feats.get("syn_ack_ratio", 0))
-    entropy = float(feats.get("max_dns_entropy", 0))
-    b_cnt = float(feats.get("byte_count", 0))
-
-    if entropy > 3.8:
-        return (
-            "CRITICAL",
-            "T1071.004 - Application Layer Protocol: DNS",
-            f"[Motor Determinista] Posible DGA/DNS Tunneling: entropía máxima={entropy:.2f} en {int(feats.get('dns_query_count', 0))} consultas DNS.",
-            "BLOCK_IP",
-            f"Contención preventiva recomendada por entropía DNS anómala ({entropy:.2f} bits).",
-        )
-    if ports >= 15 or syn_r > 5.0:
-        return (
-            "HIGH",
-            "T1046 - Network Service Discovery",
-            f"[Motor Determinista] Escaneo SYN detectado: {int(ports)} puertos destino con ratio SYN/ACK={syn_r:.2f}.",
-            "BLOCK_IP",
-            f"Bloqueo preventivo ante barrido vertical de {int(ports)} puertos.",
-        )
-    if b_cnt > 500_000:
-        return (
-            "CRITICAL",
-            "T1048 - Exfiltration Over Alternative Protocol",
-            f"[Motor Determinista] Transferencia saliente atípica de {int(b_cnt)} bytes en ventana de 10s.",
-            "BLOCK_IP",
-            "Posible exfiltración de datos detectada por volumen anómalo.",
-        )
-    return (
-        "MEDIUM",
-        "T1110 - Brute Force",
-        f"[Motor Determinista] Ráfaga repetitiva de conexiones ({int(feats.get('packet_count', 0))} paquetes) sobre puertos de servicio.",
-        "BLOCK_IP",
-        "Actividad de autenticación repetitiva fuera de línea base.",
-    )
-
-
-def run_stage2_triage(db_path: str, use_llm: bool) -> int:
-    ensure_schema(db_path)
-    alerts = [a for a in load_alerts(db_path) if a.get("status") == "NEW"]
-    if not alerts:
-        log_telemetry("STAGE_2_AGENTS // No hay alertas pendientes en estado NEW.")
-        enrich_triaged_alerts_with_cti(db_path)
-        return 0
-
-    triage_agent = None
-    deps = None
-    if use_llm:
-        try:
-            from src.agents.triage_agent import triage_agent as _ta
-
-            triage_agent = _ta
-            deps = build_agent_deps(db_path)
-        except Exception:
-            triage_agent = None
-
-    now_iso = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
-    processed = 0
-
-    with sqlite3.connect(db_path) as conn:
-        for alert in alerts:
-            sev, mitre, summary, action_rec, rationale = _deterministic_triage(alert)
-            if triage_agent is not None:
-                try:
-                    prompt_msg = (
-                        f"Analiza la alerta #{alert['id']} de IP origen {alert['src_ip']} hacia {alert.get('dst_ip_sample')}. "
-                        f"Score IsolationForest: {alert['anomaly_score']}. Métricas (10s): {alert['features_json']}. "
-                        "Usa tus herramientas para comprobar si el dispositivo es conocido y clasifica severidad, técnica MITRE ATT&CK y acción."
-                    )
-                    res = asyncio.run(triage_agent.run(prompt_msg, deps=deps))
-                    out = res.output
-                    sev = str(out.severity).upper()
-                    mitre = str(out.mitre_technique)
-                    summary = f"[Ollama LLM] {out.summary}"
-                    action_rec = str(out.recommended_action).upper()
-                    rationale = f"[Ollama LLM] {out.rationale}"
-                    log_telemetry(f"OLLAMA_TRIAGE // alert_id={alert['id']} -> {sev} | {mitre} | rec={action_rec}")
-                except Exception as exc:
-                    log_telemetry(f"OLLAMA_FALLBACK // alert_id={alert['id']} ({exc.__class__.__name__}) -> Clasificador determinista")
-            else:
-                log_telemetry(f"DETERMINISTIC_TRIAGE // alert_id={alert['id']} -> {sev} | {mitre}")
-
+    with sqlite3.connect(db_path, timeout=10.0) as conn:
+        cols = {r[1] for r in conn.execute("PRAGMA table_info(audit_log)").fetchall()}
+        if "event_type" in cols and "target_ip" in cols:
             conn.execute(
-                """
-                UPDATE alerts
-                SET status = 'TRIAGED', severity = ?, mitre_technique = ?, agent_summary = ?
-                WHERE id = ?
-                """,
-                (sev, mitre, summary, int(alert["id"])),
+                "INSERT INTO audit_log (timestamp, actor, event_type, target_ip, details) VALUES (?, ?, ?, ?, ?)",
+                (now_iso, actor, event_type, target_ip, details),
             )
-            if action_rec in ("BLOCK_IP", "RATE_LIMIT") or sev in ("HIGH", "CRITICAL"):
-                _insert_row_adaptive(
-                    conn,
-                    "proposed_actions",
-                    {
-                        "alert_id": int(alert["id"]),
-                        "created_at": now_iso,
-                        "action_type": "BLOCK_IP",
-                        "target_ip": str(alert["src_ip"]),
-                        "command_preview": f"netsh advfirewall firewall add rule name=\"AEGIS_BLOCK_{alert['src_ip']}\" dir=in action=block remoteip={alert['src_ip']}",
-                        "rationale": rationale,
-                        "approval_status": "PENDING",
-                    },
-                )
-            processed += 1
-        conn.commit()
-    return processed
-
-
-def simulate_kill_chain_4phases(db_path: str) -> None:
-    ensure_schema(db_path)
-    now_iso = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
-    attacker_ip = "192.168.1.214"
-    phases = [
-        (
-            "HIGH",
-            "T1046 - Network Service Discovery",
-            -0.18,
-            {
-                "packet_count": 210,
-                "byte_count": 12600,
-                "unique_dst_ips": 1,
-                "unique_dst_ports": 100,
-                "syn_ack_ratio": 100.0,
-                "avg_packet_size": 60.0,
-                "dns_query_count": 1,
-                "max_dns_entropy": 1.8,
-            },
-            "Escaneo SYN detectado: 100 puertos destino con ratio SYN/ACK=100.00.",
-        ),
-        (
-            "HIGH",
-            "T1110 - Brute Force",
-            -0.16,
-            {
-                "packet_count": 340,
-                "byte_count": 28900,
-                "unique_dst_ips": 1,
-                "unique_dst_ports": 2,
-                "syn_ack_ratio": 12.5,
-                "avg_packet_size": 85.0,
-                "dns_query_count": 0,
-                "max_dns_entropy": 0.0,
-            },
-            "Fuerza bruta SSH/SMB detectada: 340 intentos concentrados en puertos 22 y 445.",
-        ),
-        (
-            "CRITICAL",
-            "T1071.004 - Application Layer Protocol: DNS",
-            -0.21,
-            {
-                "packet_count": 65,
-                "byte_count": 9400,
-                "unique_dst_ips": 1,
-                "unique_dst_ports": 1,
-                "syn_ack_ratio": 0.0,
-                "avg_packet_size": 144.0,
-                "dns_query_count": 25,
-                "max_dns_entropy": 4.38,
-            },
-            "Posible DGA/DNS Tunneling: entropía máxima=4.38 en 25 consultas DNS.",
-        ),
-        (
-            "CRITICAL",
-            "T1048 - Exfiltration Over Alternative Protocol",
-            -0.24,
-            {
-                "packet_count": 920,
-                "byte_count": 1280000,
-                "unique_dst_ips": 1,
-                "unique_dst_ports": 1,
-                "syn_ack_ratio": 0.2,
-                "avg_packet_size": 1391.0,
-                "dns_query_count": 2,
-                "max_dns_entropy": 2.1,
-            },
-            "Exfiltración saliente detectada: 1.28 MB transmitidos hacia host externo sospechoso.",
-        ),
-    ]
-
-    with sqlite3.connect(db_path) as conn:
-        last_alert_id = 1
-        for sev, mitre, score, feats, summary in phases:
-            last_alert_id = _insert_row_adaptive(
-                conn,
-                "alerts",
-                {
-                    "created_at": now_iso,
-                    "window_start": now_iso,
-                    "window_end": now_iso,
-                    "src_ip": attacker_ip,
-                    "dst_ip_sample": "192.168.1.10",
-                    "anomaly_score": score,
-                    "features_json": json.dumps(feats),
-                    "status": "TRIAGED",
-                    "severity": sev,
-                    "mitre_technique": mitre,
-                    "agent_summary": summary,
-                },
-            )
-
-        _insert_row_adaptive(
-            conn,
-            "proposed_actions",
-            {
-                "alert_id": last_alert_id,
-                "created_at": now_iso,
-                "action_type": "BLOCK_IP",
-                "target_ip": attacker_ip,
-                "command_preview": f"netsh advfirewall firewall add rule name=\"AEGIS_BLOCK_{attacker_ip}\" dir=in action=block remoteip={attacker_ip}",
-                "rationale": "Cadena completa de 4 fases MITRE ATT&CK confirmada sobre 192.168.1.214. Se requiere aislamiento inmediato.",
-                "approval_status": "PENDING",
-            },
-        )
-        conn.commit()
-    log_telemetry(f"PURPLE_TEAM_SIM // Kill Chain de 4 fases inyectada para {attacker_ip}")
-
-
-def reset_demo_db(db_path: str) -> None:
-    ensure_schema(db_path)
-    with sqlite3.connect(db_path) as conn:
-        conn.execute("DELETE FROM proposed_actions;")
-        conn.execute("DELETE FROM alerts;")
-        conn.commit()
-    st.session_state["telemetry_logs"] = []
-    log_telemetry("SYSTEM_RESET // Tablas alerts y proposed_actions limpiadas.")
-
-
-# ---------------------------------------------------------------------------
-# 5. MOTOR DE DISEÑO CYBERPUNK TACTICAL HUD (AZUL OSCURO + ESMERALDA / MODO CLARO)
-# ---------------------------------------------------------------------------
-def inject_tactical_theme(is_dark: bool) -> None:
-    if is_dark:
-        st.markdown(
-            """
-            <style>
-            @import url('https://fonts.googleapis.com/css2?family=Chakra+Petch:wght@500;600;700&family=JetBrains+Mono:wght@400;500;600;700&display=swap');
-
-            html, body, [class*="css"], .stApp, section[data-testid="stSidebar"] * {
-                font-family: 'Chakra Petch', sans-serif !important;
-            }
-            section[data-testid="stSidebar"] p,
-            section[data-testid="stSidebar"] label,
-            section[data-testid="stSidebar"] span,
-            section[data-testid="stSidebar"] small {
-                font-family: 'Chakra Petch', sans-serif !important;
-                letter-spacing: 0.03em !important;
-            }
-            header[data-testid="stHeader"] {
-                background: transparent !important;
-            }
-            .stApp {
-                background-color: #03060C !important;
-                background-image:
-                    radial-gradient(ellipse at 12% 8%, rgba(0, 140, 255, 0.22) 0%, transparent 45%),
-                    radial-gradient(ellipse at 88% 15%, rgba(0, 255, 156, 0.14) 0%, transparent 42%),
-                    radial-gradient(ellipse at 50% 95%, rgba(6, 85, 127, 0.24) 0%, transparent 50%),
-                    radial-gradient(rgba(0, 255, 156, 0.13) 1px, transparent 1px) !important;
-                background-size: 100% 100%, 100% 100%, 100% 100%, 16px 16px !important;
-                color: #E2E8F0 !important;
-            }
-            section[data-testid="stSidebar"] {
-                background: linear-gradient(180deg, #040914 0%, #071324 100%) !important;
-                border-right: 1px solid rgba(0, 255, 156, 0.28) !important;
-            }
-            h1, h2, h3 {
-                font-family: 'Chakra Petch', sans-serif !important;
-                font-weight: 700 !important;
-                letter-spacing: 0.05em !important;
-                text-transform: uppercase !important;
-                color: #F8FAFC !important;
-                text-shadow: 0 0 16px rgba(0, 200, 255, 0.32) !important;
-            }
-            h1::after, h2::after {
-                content: "_";
-                color: #00FF9C;
-                margin-left: 2px;
-            }
-            div[data-testid="stMetric"] {
-                padding: 20px 24px !important;
-                gap: 8px !important;
-                min-height: 126px !important;
-                display: flex !important;
-                flex-direction: column !important;
-                justify-content: space-between !important;
-                background:
-                    linear-gradient(to right, #00FF9C 2px, transparent 2px) 0 0,
-                    linear-gradient(to bottom, #00FF9C 2px, transparent 2px) 0 0,
-                    linear-gradient(to left, #00C8FF 2px, transparent 2px) 100% 100%,
-                    linear-gradient(to top, #00C8FF 2px, transparent 2px) 100% 100%,
-                    linear-gradient(155deg, rgba(7, 18, 34, 0.92), rgba(4, 10, 20, 0.98)) !important;
-                background-repeat: no-repeat !important;
-                background-size: 12px 12px, 12px 12px, 12px 12px, 12px 12px, 100% 100% !important;
-                border: 1px solid rgba(0, 200, 255, 0.28) !important;
-                border-radius: 4px !important;
-                box-shadow: 0 8px 26px rgba(0, 0, 0, 0.65) !important;
-            }
-            div[data-testid="stVerticalBlockBorderWrapper"] {
-                padding: 18px 22px !important;
-                background:
-                    linear-gradient(to right, #00FF9C 2px, transparent 2px) 0 0,
-                    linear-gradient(to bottom, #00FF9C 2px, transparent 2px) 0 0,
-                    linear-gradient(to left, #00C8FF 2px, transparent 2px) 100% 100%,
-                    linear-gradient(to top, #00C8FF 2px, transparent 2px) 100% 100%,
-                    linear-gradient(155deg, rgba(7, 18, 34, 0.90), rgba(4, 10, 20, 0.96)) !important;
-                background-repeat: no-repeat !important;
-                background-size: 12px 12px, 12px 12px, 12px 12px, 12px 12px, 100% 100% !important;
-                border: 1px solid rgba(0, 200, 255, 0.26) !important;
-                border-radius: 4px !important;
-                box-shadow: 0 6px 24px rgba(0, 0, 0, 0.65) !important;
-            }
-            div[data-testid="stMetricLabel"] p {
-                font-family: 'JetBrains Mono', monospace !important;
-                font-size: 0.72rem !important;
-                letter-spacing: 0.14em !important;
-                color: #38BDF8 !important;
-            }
-            div[data-testid="stMetricValue"] {
-                font-family: 'JetBrains Mono', monospace !important;
-                font-weight: 700 !important;
-                color: #00FF9C !important;
-                text-shadow: 0 0 14px rgba(0, 255, 156, 0.42) !important;
-            }
-            .stButton > button {
-                font-family: 'JetBrains Mono', monospace !important;
-                font-size: 0.76rem !important;
-                font-weight: 600 !important;
-                letter-spacing: 0.04em !important;
-                text-transform: uppercase !important;
-                border-radius: 3px !important;
-                border: 1px solid rgba(0, 200, 255, 0.45) !important;
-                background: linear-gradient(135deg, rgba(6, 78, 115, 0.42) 0%, rgba(5, 14, 28, 0.95) 100%) !important;
-                color: #E0F2FE !important;
-                transition: all 0.18s ease !important;
-            }
-            .stButton > button:hover {
-                border-color: #00FF9C !important;
-                background: linear-gradient(135deg, rgba(0, 255, 156, 0.22) 0%, rgba(6, 85, 127, 0.55) 100%) !important;
-                box-shadow: 0 0 16px rgba(0, 255, 156, 0.35) !important;
-                color: #00FF9C !important;
-            }
-            div[data-baseweb="tab-list"] {
-                gap: 6px !important;
-                background: rgba(5, 12, 24, 0.92) !important;
-                padding: 5px !important;
-                border-radius: 4px !important;
-                border: 1px solid rgba(0, 200, 255, 0.25) !important;
-            }
-            button[data-baseweb="tab"] {
-                font-family: 'JetBrains Mono', monospace !important;
-                font-size: 0.76rem !important;
-                text-transform: uppercase !important;
-                color: #94A3B8 !important;
-            }
-            button[data-baseweb="tab"][aria-selected="true"] {
-                background: rgba(0, 255, 156, 0.14) !important;
-                border: 1px solid rgba(0, 255, 156, 0.55) !important;
-                color: #00FF9C !important;
-            }
-            div[data-baseweb="select"] > div {
-                background-color: #061222 !important;
-                border: 1px solid rgba(0, 200, 255, 0.42) !important;
-                color: #E2E8F0 !important;
-                border-radius: 3px !important;
-            }
-            div[data-baseweb="select"] span {
-                color: #E2E8F0 !important;
-                font-family: 'JetBrains Mono', monospace !important;
-            }
-            code, pre {
-                font-family: 'JetBrains Mono', monospace !important;
-                color: #00FF9C !important;
-                background: rgba(4, 12, 22, 0.95) !important;
-                border: 1px solid rgba(0, 255, 156, 0.32) !important;
-            }
-            .cyber-console-strip {
-                font-family: 'JetBrains Mono', monospace;
-                font-size: 0.74rem;
-                line-height: 1.55;
-                padding: 10px 14px;
-                margin-bottom: 14px;
-                border-radius: 3px;
-                background: rgba(3, 9, 18, 0.95);
-                border: 1px solid rgba(0, 255, 156, 0.30);
-                border-left: 3px solid #00FF9C;
-                color: #94A3B8;
-            }
-            .cyber-console-strip span.ok { color: #00FF9C; font-weight: 600; }
-            .cyber-console-strip span.sys { color: #00C8FF; font-weight: 600; }
-            </style>
-            """,
-            unsafe_allow_html=True,
-        )
-    else:
-        st.markdown(
-            """
-            <style>
-            @import url('https://fonts.googleapis.com/css2?family=Chakra+Petch:wght@500;600;700&family=JetBrains+Mono:wght@400;500;600&display=swap');
-
-            html, body, [class*="css"] {
-                font-family: 'Chakra Petch', sans-serif !important;
-            }
-            header[data-testid="stHeader"] {
-                background: #F4F7FA !important;
-            }
-            html body .stApp {
-                background-color: #F4F7FA !important;
-                background-image: radial-gradient(rgba(6, 85, 127, 0.14) 1px, transparent 1px) !important;
-                background-size: 16px 16px !important;
-                color: #0F172A !important;
-            }
-            html body section[data-testid="stSidebar"] {
-                background-color: #FFFFFF !important;
-                border-right: 1px solid #CBD5E1 !important;
-            }
-            html body h1, html body h2, html body h3 {
-                font-family: 'Chakra Petch', sans-serif !important;
-                color: #0B192C !important;
-                background: none !important;
-                -webkit-text-fill-color: #0B192C !important;
-                text-shadow: none !important;
-            }
-            html body div[data-testid="stMetric"],
-            html body div[data-testid="stVerticalBlockBorderWrapper"] {
-                background: #FFFFFF !important;
-                border: 1px solid #CBD5E1 !important;
-                border-left: 3px solid #06557F !important;
-                border-radius: 6px !important;
-                box-shadow: 0 2px 8px rgba(15, 23, 42, 0.06) !important;
-            }
-            html body div[data-testid="stMetricLabel"] p {
-                font-family: 'JetBrains Mono', monospace !important;
-                color: #475569 !important;
-            }
-            html body div[data-testid="stMetricValue"] {
-                font-family: 'JetBrains Mono', monospace !important;
-                color: #06557F !important;
-                text-shadow: none !important;
-            }
-            html body div[data-baseweb="select"] > div,
-            html body div[data-baseweb="base-input"] > div,
-            html body input {
-                background-color: #FFFFFF !important;
-                border: 1px solid #94A3B8 !important;
-                color: #0F172A !important;
-                border-radius: 4px !important;
-            }
-            html body div[data-baseweb="select"] span,
-            html body div[data-baseweb="select"] div,
-            html body ul[data-baseweb="menu"],
-            html body ul[data-baseweb="menu"] li {
-                background-color: #FFFFFF !important;
-                color: #0F172A !important;
-            }
-            html body div[data-testid="stAlert"] {
-                background-color: #ECFDF5 !important;
-                border: 1px solid #10BA71 !important;
-                color: #064E3B !important;
-            }
-            html body div[data-testid="stAlert"] p {
-                color: #064E3B !important;
-            }
-            html body code, html body pre {
-                font-family: 'JetBrains Mono', monospace !important;
-                background-color: #E2E8F0 !important;
-                color: #0F172A !important;
-                border: 1px solid #CBD5E1 !important;
-            }
-            html body .stButton > button {
-                font-family: 'JetBrains Mono', monospace !important;
-                background: #FFFFFF !important;
-                color: #0B192C !important;
-                border: 1px solid #06557F !important;
-                border-radius: 4px !important;
-            }
-            html body .stButton > button:hover {
-                background: #06557F !important;
-                color: #FFFFFF !important;
-            }
-            .cyber-console-strip {
-                font-family: 'JetBrains Mono', monospace;
-                font-size: 0.74rem;
-                line-height: 1.55;
-                padding: 10px 14px;
-                margin-bottom: 14px;
-                border-radius: 4px;
-                background: #FFFFFF;
-                border: 1px solid #CBD5E1;
-                border-left: 3px solid #06557F;
-                color: #334155;
-            }
-            .cyber-console-strip span.ok { color: #059669; font-weight: 700; }
-            .cyber-console-strip span.sys { color: #06557F; font-weight: 700; }
-            </style>
-            """,
-            unsafe_allow_html=True,
-        )
-
-
-# ---------------------------------------------------------------------------
-# 6. PANTALLA DE ACCESO RBAC (SIN CREDENCIALES POR DEFECTO)
-# ---------------------------------------------------------------------------
-def render_auth_gate() -> dict[str, str] | None:
-    if "auth_user" in st.session_state and st.session_state["auth_user"]:
-        return st.session_state["auth_user"]
-
-    users = load_rbac_users()
-    col_l, col_c, col_r = st.columns([1, 1.4, 1])
-    with col_c:
-        st.markdown("## ◈ AEGIS LOCAL SOC // ACCESO RBAC")
-        if not users:
-            st.info("Primera inicialización detectada. Crea tu cuenta local cifrada con PBKDF2-HMAC-SHA256.")
-            with st.form("rbac_setup_form"):
-                full_name = st.text_input("Nombre del Analista", value="Analista SOC")
-                username = st.text_input("Usuario de acceso", value="analista")
-                role = st.selectbox(
-                    "Rol Operativo",
-                    [
-                        "Analista Senior (Contención + Simulación)",
-                        "Auditor (Solo Lectura + Informes ENS)",
-                    ],
-                )
-                pw1 = st.text_input("Contraseña (mín. 8 caracteres)", type="password")
-                pw2 = st.text_input("Confirmar contraseña", type="password")
-                if st.form_submit_button("◈ Registrar Credencial Local", use_container_width=True):
-                    if len(pw1) < 8:
-                        st.error("La contraseña debe tener al menos 8 caracteres.")
-                    elif pw1 != pw2:
-                        st.error("Las contraseñas no coinciden.")
-                    elif not username.strip():
-                        st.error("Indica un nombre de usuario válido.")
-                    else:
-                        save_rbac_user(username, full_name, role, pw1)
-                        st.success("Credencial registrada correctamente. Inicia sesión.")
-                        st.rerun()
         else:
-            with st.form("rbac_login_form"):
-                username = st.text_input("Usuario")
-                password = st.text_input("Contraseña", type="password")
-                if st.form_submit_button("◈ Iniciar Sesión en Consola SOC", use_container_width=True):
-                    u_rec = users.get(username.strip().lower())
-                    if u_rec and verify_password(password, u_rec["salt"], u_rec["password_hash"]):
-                        st.session_state["auth_user"] = u_rec
-                        log_telemetry(f"AUTH_OK // Sesión iniciada por {u_rec['username']} ({u_rec['role']})")
-                        st.rerun()
-                    else:
-                        st.error("Credenciales inválidas.")
-    return None
+            conn.execute(
+                "INSERT INTO audit_log (timestamp, actor, action, target, details) VALUES (?, ?, ?, ?, ?)",
+                (now_iso, actor, event_type, target_ip, details),
+            )
+        conn.commit()
 
 
-# ---------------------------------------------------------------------------
-# 7. APLICACIÓN PRINCIPAL
-# ---------------------------------------------------------------------------
-
-# ---------------------------------------------------------------------------
-# 6B. FUNCIONES EXPORTADAS PARA TESTS Y L?GICA SOAR HITL
-# ---------------------------------------------------------------------------
-
-def enrich_triaged_alerts_with_cti(db_path: str) -> int:
-    """Enriquece alertas con reputaci?n CTI local/externa y eleva severidad si hay coincidencia."""
-    hits = 0
-    with sqlite3.connect(db_path) as conn:
+def fetch_alerts(db_path: str | Path, limit: int = 250) -> list[dict[str, Any]]:
+    db_str = str(db_path)
+    ensure_schema(db_str)
+    with sqlite3.connect(db_str, timeout=10.0) as conn:
         conn.row_factory = sqlite3.Row
         rows = conn.execute(
-            "SELECT id, src_ip, severity, agent_summary FROM alerts WHERE status IN ('NEW', 'TRIAGED')"
+            "SELECT * FROM alerts ORDER BY id DESC LIMIT ?",
+            (int(limit),),
         ).fetchall()
-        for r in rows:
-            summary_txt = str(r["agent_summary"] or "")
-            if "[CTI HIT:" in summary_txt:
-                continue
-            cti = enrich_ip(str(r["src_ip"]), db_path=db_path, allow_external_lookup=True)
-            if cti.get("malicious"):
-                tag = f"[CTI HIT: {cti['source']} | Score {cti['confidence_score']}/100]"
-                new_summary = f"{tag} {summary_txt}".strip()
-                conn.execute(
-                    "UPDATE alerts SET severity = 'CRITICAL', agent_summary = ? WHERE id = ?",
-                    (new_summary, int(r["id"])),
-                )
-                conn.execute(
-                    "UPDATE proposed_actions SET rationale = ? || ' ' || rationale WHERE alert_id = ? AND rationale NOT LIKE '[CTI HIT:%'",
-                    (tag, int(r["id"])),
-                )
-                hits += 1
-        conn.commit()
-    return hits
+    return [dict(r) for r in rows]
+
+
+def fetch_proposed_actions(db_path: str | Path, limit: int = 200) -> list[dict[str, Any]]:
+    db_str = str(db_path)
+    ensure_schema(db_str)
+    with sqlite3.connect(db_str, timeout=10.0) as conn:
+        conn.row_factory = sqlite3.Row
+        rows = conn.execute(
+            """
+            SELECT pa.*, a.src_ip AS alert_src_ip, a.severity AS alert_severity,
+                   a.mitre_technique AS alert_mitre, a.anomaly_score AS alert_score,
+                   a.features_json AS alert_features_json
+            FROM proposed_actions pa
+            LEFT JOIN alerts a ON pa.alert_id = a.id
+            ORDER BY
+                CASE UPPER(pa.approval_status) WHEN 'PENDING' THEN 0 ELSE 1 END,
+                pa.id DESC
+            LIMIT ?
+            """,
+            (int(limit),),
+        ).fetchall()
+    return [dict(r) for r in rows]
+
+
+def fetch_audit_logs(db_path: str | Path, limit: int = 100) -> list[dict[str, Any]]:
+    db_str = str(db_path)
+    ensure_schema(db_str)
+    with sqlite3.connect(db_str, timeout=10.0) as conn:
+        conn.row_factory = sqlite3.Row
+        rows = conn.execute(
+            "SELECT * FROM audit_log ORDER BY id DESC LIMIT ?",
+            (int(limit),),
+        ).fetchall()
+    return [dict(r) for r in rows]
+
+
+# ---------------------------------------------------------------------------
+# 2. KPIs, Gobernanza SOAR, CTI y Triaje
+# ---------------------------------------------------------------------------
 
 
 def compute_soc_kpis(
@@ -949,59 +266,54 @@ def compute_soc_kpis(
     db_path: str | Path | None = None,
     alerts: list[dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
+    """Calcula KPIs operativos del SOC aceptando ruta SQLite o listas en memoria."""
     target_db = db_path if db_path is not None else (
         alerts_or_db if isinstance(alerts_or_db, (str, Path)) else None
     )
     if target_db is not None:
-        db_str = str(target_db)
-        alerts_list = load_alerts(db_str)
-        actions_list = load_actions(db_str) if actions is None else list(actions)
+        alerts_list = fetch_alerts(target_db, limit=5000)
+        actions_list = fetch_proposed_actions(target_db, limit=5000) if actions is None else list(actions)
     else:
         alerts_list = list(alerts if alerts is not None else (alerts_or_db or []))
         actions_list = list(actions or [])
 
     total_alerts = len(alerts_list)
-    high_crit = sum(
-        1 for a in alerts_list if str(a.get("severity") or "").upper() in ("HIGH", "CRITICAL")
-    )
-    critical_cnt = sum(
-        1 for a in alerts_list if str(a.get("severity") or "").upper() == "CRITICAL"
-    )
-    high_cnt = sum(
-        1 for a in alerts_list if str(a.get("severity") or "").upper() == "HIGH"
-    )
-    pending_soar = sum(
-        1 for act in actions_list if str(act.get("approval_status") or "").upper() == "PENDING"
-    )
-    approved_soar = sum(
-        1
-        for act in actions_list
-        if str(act.get("approval_status") or "").upper() in ("APPROVED", "EXECUTED")
-    )
-    rejected_soar = sum(
-        1 for act in actions_list if str(act.get("approval_status") or "").upper() == "REJECTED"
-    )
-    triaged_cnt = sum(
+    critical_count = sum(1 for a in alerts_list if str(a.get("severity") or "").upper() == "CRITICAL")
+    high_count = sum(1 for a in alerts_list if str(a.get("severity") or "").upper() == "HIGH")
+    high_critical = critical_count + high_count
+
+    triaged_alerts = sum(
         1 for a in alerts_list if str(a.get("status") or "").upper() in ("TRIAGED", "RESOLVED")
     )
-    coverage = round((triaged_cnt / total_alerts) * 100.0, 1) if total_alerts else 0.0
+    resolved_alerts = sum(
+        1 for a in alerts_list if str(a.get("status") or "").upper() == "RESOLVED"
+    )
+    coverage = round((triaged_alerts / total_alerts) * 100.0, 1) if total_alerts else 0.0
+
+    pending_actions = sum(
+        1 for p in actions_list if str(p.get("approval_status") or "").upper() == "PENDING"
+    )
+    executed_actions = sum(
+        1 for p in actions_list if str(p.get("approval_status") or "").upper() in ("APPROVED", "EXECUTED")
+    )
+    rejected_actions = sum(
+        1 for p in actions_list if str(p.get("approval_status") or "").upper() == "REJECTED"
+    )
 
     return {
         "total_alerts": total_alerts,
-        "high_critical": high_crit,
-        "high_critical_alerts": high_crit,
-        "high_crit_alerts": high_crit,
-        "critical_alerts": critical_cnt,
-        "high_alerts": high_cnt,
-        "automation_rate": coverage,
+        "high_critical": high_critical,
+        "high_critical_alerts": high_critical,
+        "critical_count": critical_count,
+        "high_count": high_count,
+        "triaged_alerts": triaged_alerts,
+        "resolved_alerts": resolved_alerts,
         "triage_coverage_pct": coverage,
         "triage_coverage": int(round(coverage)),
-        "pending_actions": pending_soar,
-        "pending_soar": pending_soar,
-        "approved_actions": approved_soar,
-        "executed_actions": approved_soar,
-        "rejected_actions": rejected_soar,
-        "triaged_alerts": triaged_cnt,
+        "pending_actions": pending_actions,
+        "executed_actions": executed_actions,
+        "rejected_actions": rejected_actions,
+        "automation_rate": coverage,
     }
 
 
@@ -1010,12 +322,11 @@ def apply_human_decision(
     db_path: str | Path | None = None,
     action_id: int | None = None,
     decision: str | bool | None = None,
-    approved: bool | None = None,
-    reviewer: str | None = None,
-    reviewed_by: str | None = None,
-    analyst: str | None = None,
+    analyst: str = "SENIOR_ANALYST",
+    mode: str = "SIMULATED",
     **kwargs: Any,
 ) -> str:
+    """Aplica aprobación o rechazo humano sobre una propuesta SOAR."""
     if args:
         if isinstance(args[0], (str, Path)):
             db_path = args[0]
@@ -1023,556 +334,1239 @@ def apply_human_decision(
                 action_id = int(args[1])
             if len(args) > 2 and decision is None:
                 decision = args[2]
-            if len(args) > 3 and reviewer is None:
-                reviewer = str(args[3])
         else:
             action_id = int(args[0])
             if len(args) > 1 and decision is None:
                 decision = args[1]
-            if len(args) > 2 and reviewer is None:
-                reviewer = str(args[2])
-            if len(args) > 3 and db_path is None:
-                db_path = args[3]
+            if len(args) > 2 and db_path is None:
+                db_path = args[2]
 
-    db_str = str(db_path or "data/soc.db")
+    db_str = str(db_path or DEFAULT_DB_PATH)
     act_id = int(action_id or 0)
-    who = str(reviewed_by or reviewer or analyst or "analyst")
+    ensure_schema(db_str)
 
-    if approved is not None:
-        is_approve = bool(approved)
-    elif isinstance(decision, bool):
+    if isinstance(decision, bool):
         is_approve = decision
     else:
         norm = str(decision or "APPROVE").strip().upper()
-        is_approve = norm in ("APPROVE", "APPROVED", "EXECUTE", "EXECUTED", "ACCEPT", "ACCEPTED", "TRUE", "1")
+        is_approve = norm in ("APPROVE", "APPROVED", "EXECUTE", "EXECUTED", "ACCEPT", "TRUE", "1")
 
     final_status = "EXECUTED" if is_approve else "REJECTED"
-    now_ts = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    now_iso = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    target_ip = "UNKNOWN"
+    cmd_preview = ""
 
-    ensure_schema(db_str)
-    with sqlite3.connect(db_str) as conn:
-        conn.row_factory = sqlite3.Row
+    with sqlite3.connect(db_str, timeout=10.0) as conn:
         row = conn.execute(
-            "SELECT id, alert_id, target_ip FROM proposed_actions WHERE id = ?",
+            "SELECT alert_id, target_ip, COALESCE(command_preview, firewall_command, '') FROM proposed_actions WHERE id = ?",
             (act_id,),
         ).fetchone()
-        if row is None:
-            raise ValueError(f"Action SOAR #{act_id} not found in {db_str}")
+        alert_id = None
+        if row:
+            alert_id = row[0]
+            target_ip = str(row[1] or "UNKNOWN")
+            cmd_preview = str(row[2] or "")
 
         conn.execute(
             """
             UPDATE proposed_actions
-            SET approval_status = ?, reviewed_by = ?, reviewed_at = ?
+            SET approval_status = ?, reviewed_by = ?, reviewed_at = ?, executed_at = ?
             WHERE id = ?
             """,
-            (final_status, who, now_ts, act_id),
+            (final_status, analyst, now_iso, now_iso if is_approve else None, act_id),
         )
-        if is_approve and row["alert_id"]:
+        if is_approve and alert_id:
             conn.execute(
                 "UPDATE alerts SET status = 'RESOLVED' WHERE id = ?",
-                (int(row["alert_id"]),),
+                (int(alert_id),),
             )
         conn.commit()
 
-    return f"Action #{act_id} ({row['target_ip']}) -> {final_status} by {who}"
+    _log_audit(
+        db_str,
+        analyst,
+        f"SOAR_{final_status}",
+        target_ip,
+        f"Propuesta #{act_id} -> {final_status} (modo {mode}) | {cmd_preview[:140]}",
+    )
+    return f"{final_status}: Propuesta #{act_id} sobre {target_ip} firmada ({mode})."
+
+
+def enrich_triaged_alerts_with_cti(db_path: str) -> int:
+    """Enriquece alertas con reputación CTI local/externa y eleva severidad si hay coincidencia."""
+    ensure_schema(db_path)
+    try:
+        from src.cti.enricher import enrich_ip
+    except Exception:
+        return 0
+
+    hits = 0
+    with sqlite3.connect(db_path, timeout=10.0) as conn:
+        conn.row_factory = sqlite3.Row
+        rows = conn.execute(
+            "SELECT id, src_ip, severity, agent_summary FROM alerts WHERE UPPER(COALESCE(status, 'NEW')) IN ('NEW', 'TRIAGED')"
+        ).fetchall()
+        for r in rows:
+            summary_txt = str(r["agent_summary"] or "")
+            if "[CTI HIT:" in summary_txt:
+                continue
+            cti = enrich_ip(str(r["src_ip"]), db_path=db_path, allow_external_lookup=True)
+            if cti.get("malicious"):
+                tag = f"[CTI HIT: {cti.get('source', 'OSINT')} | Score {cti.get('confidence_score', 90)}/100]"
+                new_summary = f"{tag} {summary_txt}".strip()
+                conn.execute(
+                    "UPDATE alerts SET severity = 'CRITICAL', agent_summary = ? WHERE id = ?",
+                    (new_summary, int(r["id"])),
+                )
+                conn.execute(
+                    """
+                    UPDATE proposed_actions
+                    SET rationale = ? || ' ' || COALESCE(rationale, '')
+                    WHERE alert_id = ? AND COALESCE(rationale, '') NOT LIKE '[CTI HIT:%'
+                    """,
+                    (tag, int(r["id"])),
+                )
+                hits += 1
+        conn.commit()
+    return hits
+
+
+# ---------------------------------------------------------------------------
+# 3. Extracción del vector de 8 características ML y Motor de Triaje
+# ---------------------------------------------------------------------------
+
+
+def _parse_features_vector(raw_json: Any) -> dict[str, float]:
+    """Extrae y normaliza el vector real de 8 características desde features_json."""
+    if isinstance(raw_json, dict):
+        data = raw_json
+    else:
+        try:
+            data = json.loads(str(raw_json or "{}"))
+        except Exception:
+            data = {}
+
+    def _pick(*keys: str, default: float = 0.0) -> float:
+        for k in keys:
+            if k in data and data[k] is not None:
+                try:
+                    return float(data[k])
+                except (TypeError, ValueError):
+                    continue
+        return default
+
+    return {
+        "packet_count": _pick("packet_count", "packets", "packet_rate", "pps"),
+        "byte_count": _pick("byte_count", "bytes", "total_bytes"),
+        "unique_dst_ips": _pick("unique_dst_ips", "dst_ips"),
+        "unique_dst_ports": _pick("unique_dst_ports", "dst_port_count", "unique_ports"),
+        "syn_ack_ratio": _pick("syn_ack_ratio", "syn_ratio", "tcp_syn_ratio"),
+        "avg_packet_size": _pick("avg_packet_size", "avg_pkt_size", "mean_packet_size"),
+        "dns_query_count": _pick("dns_query_count", "dns_queries", "dns_query_ratio"),
+        "max_dns_entropy": _pick("max_dns_entropy", "dns_entropy", "avg_dns_entropy"),
+    }
+
+
+def _classify_alert_deterministic(
+    feats: dict[str, float],
+    score: float,
+) -> tuple[str, str, str, str]:
+    """Clasificación determinista mapeada a MITRE ATT&CK."""
+    pkts = feats.get("packet_count", 0.0)
+    bcount = feats.get("byte_count", 0.0)
+    ports = feats.get("unique_dst_ports", 0.0)
+    syn_r = feats.get("syn_ack_ratio", 0.0)
+    dns_ent = feats.get("max_dns_entropy", 0.0)
+
+    if pkts >= 500 and syn_r >= 5.0:
+        return (
+            "CRITICAL",
+            "T1498 - Network Denial of Service",
+            f"Tráfico volumétrico SYN flood ({int(pkts)} pkts, ratio SYN/ACK={syn_r:.1f}).",
+            "Saturación de tasa de paquetes respecto a la ventana temporal de 10 segundos.",
+        )
+    if dns_ent >= 3.4:
+        return (
+            "CRITICAL",
+            "T1071.004 - Application Layer Protocol: DNS",
+            f"Entropía DNS elevada ({dns_ent:.2f} bits) compatible con túnel C2 / DGA.",
+            "Entropía léxica de subdominios anómala frente a línea base corporativa.",
+        )
+    if ports >= 15 or syn_r >= 3.0:
+        return (
+            "HIGH",
+            "T1046 - Network Service Discovery",
+            f"Reconocimiento activo de puertos ({int(ports)} puertos destino, SYN/ACK={syn_r:.1f}).",
+            "Ráfaga de paquetes TCP SYN sin completar handshake de 3 vías.",
+        )
+    if bcount >= 500_000:
+        return (
+            "HIGH",
+            "T1048 - Exfiltration Over Alternative Protocol",
+            f"Transferencia saliente anómala ({int(bcount):,} bytes).",
+            "Volumen saliente elevado fuera del perfil habitual del activo.",
+        )
+    sev = "HIGH" if score <= -0.15 else "MEDIUM"
+    return (
+        sev,
+        "T1046 - Network Service Discovery",
+        f"Desviación estadística detectada por IsolationForest (score={score:.4f}).",
+        "Combinación multivariante anómala en el vector de 8 características.",
+    )
+
+
+def _generate_d3fend_soar_payload(
+    src_ip: str,
+    mitre_technique: str,
+    feats: dict[str, float],
+    db_path: str,
+    use_llm: bool = False,
+) -> tuple[str, str, str]:
+    """Genera comando y racional multicapa usando mitigation_architect."""
+    try:
+        from src.agents.mitigation_architect import (
+            format_playbook_for_soar,
+            generate_adaptive_defense_playbook,
+        )
+
+        pb = generate_adaptive_defense_playbook(
+            src_ip=src_ip,
+            mitre_technique=mitre_technique,
+            features=feats,
+            db_path=db_path,
+            use_llm=use_llm,
+        )
+        cmd, rat = format_playbook_for_soar(pb)
+        return str(pb.target_cidr), cmd, rat
+    except Exception:
+        cmd = (
+            f'netsh advfirewall firewall add rule name="AEGIS_BLOCK_{src_ip}" '
+            f"dir=in action=block remoteip={src_ip} && "
+            f"iptables -I INPUT -s {src_ip} -j DROP"
+        )
+        rat = f"Contención perimetral multicapa para {src_ip} ({mitre_technique})."
+        return src_ip, cmd, rat
+
+
+def run_autonomous_triage_pipeline(db_path: str, use_llm: bool = False) -> dict[str, int]:
+    """Ejecuta triaje sobre alertas NEW + enriquecimiento CTI + propuestas SOAR D3FEND."""
+    ensure_schema(db_path)
+    settings = load_settings()
+    whitelist = set(settings.get("network", {}).get("whitelist_ips", ["127.0.0.1", "192.168.1.1"]))
+
+    triage_agent = None
+    if use_llm:
+        try:
+            from src.agents.triage_agent import triage_agent as _ta
+
+            triage_agent = _ta
+        except Exception:
+            triage_agent = None
+
+    triaged_count = 0
+    proposals_created = 0
+
+    with sqlite3.connect(db_path, timeout=10.0) as conn:
+        conn.row_factory = sqlite3.Row
+        new_alerts = conn.execute(
+            "SELECT * FROM alerts WHERE UPPER(COALESCE(status, 'NEW')) = 'NEW' ORDER BY id ASC"
+        ).fetchall()
+
+        for row in new_alerts:
+            alert = dict(row)
+            aid = int(alert["id"])
+            src_ip = str(alert.get("src_ip") or "0.0.0.0")
+            score = float(alert.get("anomaly_score") or 0.0)
+            feats = _parse_features_vector(alert.get("features_json"))
+
+            sev, mitre, summary, rationale = _classify_alert_deterministic(feats, score)
+
+            if triage_agent is not None:
+                try:
+                    from src.agents.tools import SOCDependencies
+
+                    deps = SOCDependencies(
+                        db_path=db_path,
+                        known_devices_path=KNOWN_DEVICES_PATH,
+                        whitelist_ips=tuple(whitelist),
+                    )
+                    prompt = (
+                        f"Analiza la alerta #{aid} de IP {src_ip} con score={score:.4f} "
+                        f"y features={json.dumps(feats)}. Clasifica severidad y técnica MITRE."
+                    )
+                    res = asyncio.run(triage_agent.run(prompt, deps=deps))
+                    out = res.output
+                    sev = str(out.severity).upper()
+                    mitre = str(out.mitre_technique)
+                    summary = str(out.summary)
+                    rationale = str(out.rationale)
+                except Exception:
+                    pass
+
+            conn.execute(
+                """
+                UPDATE alerts
+                SET status = 'TRIAGED', severity = ?, mitre_technique = ?, agent_summary = ?
+                WHERE id = ?
+                """,
+                (sev, mitre, summary, aid),
+            )
+            triaged_count += 1
+
+            if sev in ("HIGH", "CRITICAL") and src_ip not in whitelist and not src_ip.startswith(("127.", "0.0.0.")):
+                exists = conn.execute(
+                    "SELECT id FROM proposed_actions WHERE alert_id = ?",
+                    (aid,),
+                ).fetchone()
+                if not exists:
+                    target_cidr, cmd_preview, arch_rat = _generate_d3fend_soar_payload(
+                        src_ip=src_ip,
+                        mitre_technique=mitre,
+                        feats=feats,
+                        db_path=db_path,
+                        use_llm=use_llm,
+                    )
+                    full_rat = f"{rationale} || {arch_rat}"
+                    now_iso = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+                    conn.execute(
+                        """
+                        INSERT INTO proposed_actions
+                            (alert_id, created_at, action_type, target_ip, command_preview, rationale, firewall_command, justification, approval_status)
+                        VALUES (?, ?, 'MULTI_LAYER_DEFENSE', ?, ?, ?, ?, ?, 'PENDING')
+                        """,
+                        (aid, now_iso, target_cidr, cmd_preview, full_rat, cmd_preview, full_rat),
+                    )
+                    proposals_created += 1
+
+        conn.commit()
+
+    cti_hits = enrich_triaged_alerts_with_cti(db_path)
+
+    _log_audit(
+        db_path,
+        "AUTONOMOUS_TRIAGE",
+        "TRIAGE_BATCH",
+        "NEW_ALERTS",
+        f"Triadas={triaged_count} | Propuestas SOAR={proposals_created} | CTI Hits={cti_hits}",
+    )
+    return {
+        "triaged": triaged_count,
+        "proposals": proposals_created,
+        "cti_hits": cti_hits,
+    }
+
+
+def run_stage2_triage(db_path: str, use_llm: bool = False) -> int:
+    """Compatibilidad con scripts E2E: ejecuta el triaje y devuelve el total clasificado."""
+    res = run_autonomous_triage_pipeline(db_path=db_path, use_llm=use_llm)
+    return int(res.get("triaged", 0))
+
+
+def _upgrade_pending_soar_to_d3fend(db_path: str, use_llm: bool = False) -> int:
+    ensure_schema(db_path)
+    updated = 0
+    with sqlite3.connect(db_path, timeout=10.0) as conn:
+        rows = conn.execute(
+            """
+            SELECT pa.id, pa.target_ip,
+                   COALESCE(a.mitre_technique, 'T1046 - Network Service Discovery'),
+                   COALESCE(a.features_json, '{}')
+            FROM proposed_actions pa
+            LEFT JOIN alerts a ON pa.alert_id = a.id
+            WHERE UPPER(pa.approval_status) = 'PENDING'
+            """
+        ).fetchall()
+        for pid, tip, mitre, fjson in rows:
+            clean_ip = str(tip or "").split("/")[0].strip()
+            feats = _parse_features_vector(fjson)
+            target_cidr, cmd, rat = _generate_d3fend_soar_payload(
+                src_ip=clean_ip,
+                mitre_technique=str(mitre),
+                feats=feats,
+                db_path=db_path,
+                use_llm=use_llm,
+            )
+            conn.execute(
+                """
+                UPDATE proposed_actions
+                SET action_type = 'MULTI_LAYER_DEFENSE',
+                    target_ip = ?,
+                    command_preview = ?,
+                    rationale = ?,
+                    firewall_command = ?,
+                    justification = ?
+                WHERE id = ?
+                """,
+                (target_cidr, cmd, rat, cmd, rat, int(pid)),
+            )
+            updated += 1
+        conn.commit()
+    _log_audit(
+        db_path,
+        "ARCHITECT_ENGINE",
+        "UPGRADE_PLAYBOOKS_D3FEND",
+        "ALL_PENDING",
+        f"Actualizadas {updated} propuestas PENDING a MITRE D3FEND.",
+    )
+    return updated
+
+
+# ---------------------------------------------------------------------------
+# 4. Captura en Vivo con TShark (con decodificación robusta para Windows)
+# ---------------------------------------------------------------------------
+
+
+def _decode_cli_bytes(raw: bytes) -> str:
+    if not raw:
+        return ""
+    for enc in ("utf-8", "cp850", "cp1252"):
+        try:
+            text = raw.decode(enc)
+            if "Ã" in text:
+                try:
+                    return text.encode("latin-1").decode("utf-8")
+                except Exception:
+                    pass
+            return text
+        except UnicodeDecodeError:
+            continue
+    return raw.decode("utf-8", errors="replace")
+
+
+def _detect_network_interfaces() -> list[tuple[str, str]]:
+    """Devuelve lista limpia de (id_tshark, etiqueta_legible) usando tshark -D."""
+    try:
+        proc = subprocess.run(
+            ["tshark", "-D"],
+            capture_output=True,
+            timeout=6,
+            check=False,
+        )
+        stdout_text = _decode_cli_bytes(proc.stdout or b"")
+        interfaces: list[tuple[str, str]] = []
+        for raw_line in stdout_text.splitlines():
+            line = raw_line.strip()
+            m = re.match(r"^(\d+)\.\s+(.+)$", line)
+            if m:
+                idx, desc = m.group(1), m.group(2)
+                paren = re.search(r"\(([^()]+)\)\s*$", desc)
+                name = paren.group(1).replace("*", "").strip() if paren else desc[:42]
+                interfaces.append((idx, f"{idx}. {name}"))
+        if interfaces:
+            return interfaces
+    except Exception:
+        pass
+    return [("1", "1. Interfaz por defecto (tshark)")]
+
+
+def _run_live_tshark_capture(
+    db_path: str,
+    interface_id: str,
+    duration_sec: int = 8,
+    windows_count: int = 1,
+) -> dict[str, Any]:
+    """Captura tráfico real con tshark, extrae 8 features y evalúa IsolationForest."""
+    ensure_schema(db_path)
+    total_packets = 0
+    total_alerts_before = len(fetch_alerts(db_path, limit=5000))
+
+    from src.ml.detector import detect_anomalies_in_pcap
+
+    for _ in range(max(1, int(windows_count))):
+        tmp_fd, tmp_pcap = tempfile.mkstemp(prefix="aegis_live_", suffix=".pcap")
+        os.close(tmp_fd)
+        try:
+            cmd = [
+                "tshark",
+                "-i",
+                str(interface_id),
+                "-a",
+                f"duration:{int(duration_sec)}",
+                "-F",
+                "pcap",
+                "-w",
+                tmp_pcap,
+            ]
+            subprocess.run(cmd, capture_output=True, timeout=int(duration_sec) + 12, check=False)
+            if Path(tmp_pcap).is_file() and Path(tmp_pcap).stat().st_size > 24:
+                res = detect_anomalies_in_pcap(
+                    pcap_path=tmp_pcap,
+                    model_path=MODEL_PATH,
+                    db_path=db_path,
+                )
+                if isinstance(res, dict):
+                    total_packets += int(res.get("packets_processed", res.get("total_packets", 0)))
+        finally:
+            try:
+                Path(tmp_pcap).unlink(missing_ok=True)
+            except Exception:
+                pass
+
+    total_alerts_after = len(fetch_alerts(db_path, limit=5000))
+    new_alerts = max(0, total_alerts_after - total_alerts_before)
+    _log_audit(
+        db_path,
+        "LIVE_SENSOR_TSHARK",
+        "LIVE_CAPTURE_BATCH",
+        f"iface:{interface_id}",
+        f"Ventanas={windows_count} ({duration_sec}s) | Paquetes={total_packets} | Nuevas alertas={new_alerts}",
+    )
+    return {
+        "packets": total_packets,
+        "new_alerts": new_alerts,
+        "windows": windows_count,
+    }
+
+
+# ---------------------------------------------------------------------------
+# 5. Estilos CSS Sobrios (Jerarquía Humana, Cero Neón, Alto Contraste)
+# ---------------------------------------------------------------------------
+
+
+def _inject_clean_ui_css() -> None:
+    st.markdown(
+        """
+        <style>
+        @import url('https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=JetBrains+Mono:wght@400;500;600&display=swap');
+
+        :root {
+            --bg-canvas: #09090B;
+            --bg-surface: #111113;
+            --bg-elevated: #18181B;
+            --border-subtle: rgba(255, 255, 255, 0.08);
+            --border-strong: rgba(255, 255, 255, 0.14);
+            --accent: #3B82F6;
+            --text-primary: #F4F4F5;
+            --text-secondary: #A1A1AA;
+            --text-muted: #71717A;
+        }
+
+        html, body, .stApp,
+        p, div, label, input, textarea, button, select,
+        table, th, td, h1, h2, h3, h4,
+        .stMarkdown, .stMetric, .stDataFrame {
+            font-family: 'Inter', -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif !important;
+        }
+
+        code, pre, .stCode, .stCodeBlock {
+            font-family: 'JetBrains Mono', 'Consolas', monospace !important;
+            font-size: 0.82rem !important;
+        }
+
+        span[data-testid="stIconMaterial"], .material-symbols-rounded {
+            font-family: 'Material Symbols Rounded' !important;
+        }
+
+        .stApp {
+            background-color: var(--bg-canvas);
+            color: var(--text-primary);
+        }
+
+        .block-container {
+            max-width: 1380px !important;
+            padding: 1.75rem 2.25rem 3rem 2.25rem !important;
+        }
+
+        section[data-testid="stSidebar"] {
+            background-color: #0C0C0E !important;
+            border-right: 1px solid var(--border-subtle);
+        }
+
+        .soc-header {
+            display: flex;
+            justify-content: space-between;
+            align-items: flex-end;
+            padding-bottom: 1.1rem;
+            margin-bottom: 1.25rem;
+            border-bottom: 1px solid var(--border-subtle);
+        }
+
+        .soc-title {
+            font-size: 1.45rem;
+            font-weight: 600;
+            color: var(--text-primary);
+            letter-spacing: -0.02em;
+            margin: 0;
+        }
+
+        .soc-subtitle {
+            font-size: 0.85rem;
+            color: var(--text-secondary);
+            margin: 0.25rem 0 0 0;
+        }
+
+        .soc-meta {
+            font-family: 'JetBrains Mono', monospace !important;
+            font-size: 0.76rem;
+            color: var(--text-muted);
+            background: var(--bg-surface);
+            border: 1px solid var(--border-subtle);
+            border-radius: 6px;
+            padding: 0.35rem 0.65rem;
+        }
+
+        div[data-testid="stMetric"] {
+            background-color: var(--bg-surface);
+            border: 1px solid var(--border-subtle);
+            border-radius: 8px;
+            padding: 1rem 1.15rem;
+        }
+
+        div[data-testid="stMetricLabel"] {
+            color: var(--text-secondary) !important;
+            font-size: 0.78rem !important;
+            font-weight: 500 !important;
+        }
+
+        div[data-testid="stMetricValue"] {
+            color: var(--text-primary) !important;
+            font-size: 1.65rem !important;
+            font-weight: 600 !important;
+            font-variant-numeric: tabular-nums;
+            letter-spacing: -0.02em;
+        }
+
+        .stButton > button {
+            border-radius: 6px !important;
+            border: 1px solid var(--border-strong) !important;
+            background-color: var(--bg-elevated) !important;
+            color: var(--text-primary) !important;
+            font-size: 0.84rem !important;
+            font-weight: 500 !important;
+            padding: 0.45rem 0.85rem !important;
+            transition: background-color 0.15s ease, border-color 0.15s ease;
+        }
+
+        .stButton > button:hover {
+            background-color: #27272A !important;
+            border-color: rgba(255, 255, 255, 0.24) !important;
+        }
+
+        .stButton > button[kind="primary"] {
+            background-color: var(--accent) !important;
+            border-color: var(--accent) !important;
+            color: #FFFFFF !important;
+        }
+
+        .stButton > button[kind="primary"]:hover {
+            background-color: #2563EB !important;
+            border-color: #2563EB !important;
+        }
+
+        .stTabs [data-baseweb="tab-list"] {
+            gap: 1.25rem;
+            border-bottom: 1px solid var(--border-subtle);
+            margin-bottom: 1rem;
+        }
+
+        .stTabs [data-baseweb="tab"] {
+            background: transparent !important;
+            border: none !important;
+            border-bottom: 2px solid transparent !important;
+            padding: 0.55rem 0.15rem !important;
+            color: var(--text-secondary) !important;
+            font-size: 0.88rem !important;
+            font-weight: 500 !important;
+        }
+
+        .stTabs [aria-selected="true"] {
+            border-bottom: 2px solid var(--accent) !important;
+            color: var(--text-primary) !important;
+        }
+        </style>
+        """,
+        unsafe_allow_html=True,
+    )
+
+
+# ---------------------------------------------------------------------------
+# 6. Visualizaciones Altair Limpias
+# ---------------------------------------------------------------------------
+
+
+def _render_mitre_altair_chart(alerts: list[dict[str, Any]]) -> None:
+    if not alerts:
+        st.info("Sin alertas registradas para proyectar distribución MITRE ATT&CK.")
+        return
+
+    rows = []
+    for a in alerts:
+        tech_raw = str(a.get("mitre_technique") or "Sin clasificar").strip()
+        tech_short = tech_raw.split("(")[0].strip()[:42]
+        sev = str(a.get("severity") or "NEW").upper()
+        rows.append({"Tecnica": tech_short, "Severidad": sev})
+
+    df = pd.DataFrame(rows)
+    grouped = df.groupby(["Tecnica", "Severidad"], as_index=False).size().rename(columns={"size": "Alertas"})
+
+    color_scale = alt.Scale(
+        domain=["CRITICAL", "HIGH", "MEDIUM", "LOW", "NEW"],
+        range=["#EF4444", "#F97316", "#3B82F6", "#10B981", "#52525B"],
+    )
+
+    chart = (
+        alt.Chart(grouped)
+        .mark_bar(cornerRadiusTopRight=3, cornerRadiusBottomRight=3)
+        .encode(
+            x=alt.X(
+                "sum(Alertas):Q",
+                title="Alertas",
+                axis=alt.Axis(gridColor="#27272A", labelColor="#A1A1AA", titleColor="#A1A1AA", tickMinStep=1),
+            ),
+            y=alt.Y(
+                "Tecnica:N",
+                sort="-x",
+                title=None,
+                axis=alt.Axis(labelColor="#E4E4E7", labelLimit=240),
+            ),
+            color=alt.Color(
+                "Severidad:N",
+                scale=color_scale,
+                legend=alt.Legend(title="Severidad", orient="bottom", labelColor="#A1A1AA", titleColor="#E4E4E7"),
+            ),
+            tooltip=["Tecnica", "Severidad", "Alertas"],
+        )
+        .properties(height=250, background="transparent")
+        .configure_view(strokeWidth=0)
+    )
+    st.altair_chart(chart, use_container_width=True)
+
+
+def _render_anomaly_timeline_chart(alerts: list[dict[str, Any]]) -> None:
+    if not alerts:
+        st.info("Sin serie temporal de anomalías disponible.")
+        return
+
+    ordered = list(reversed(alerts[:80]))
+    rows = []
+    for idx, a in enumerate(ordered, 1):
+        ts = str(a.get("timestamp") or a.get("created_at") or f"#{idx}")
+        short_ts = ts[11:19] if len(ts) >= 19 else f"#{idx}"
+        rows.append(
+            {
+                "Ventana": idx,
+                "Hora": short_ts,
+                "ID": int(a.get("id") or idx),
+                "IP": str(a.get("src_ip") or "N/A"),
+                "Score": round(float(a.get("anomaly_score") or 0.0), 4),
+                "Severidad": str(a.get("severity") or "NEW").upper(),
+            }
+        )
+    df = pd.DataFrame(rows)
+
+    color_scale = alt.Scale(
+        domain=["CRITICAL", "HIGH", "MEDIUM", "LOW", "NEW"],
+        range=["#EF4444", "#F97316", "#3B82F6", "#10B981", "#52525B"],
+    )
+
+    line = (
+        alt.Chart(df)
+        .mark_line(color="#71717A", strokeWidth=1.75)
+        .encode(
+            x=alt.X(
+                "Ventana:Q",
+                title="Secuencia de ventanas",
+                axis=alt.Axis(gridColor="#27272A", labelColor="#A1A1AA", titleColor="#A1A1AA"),
+            ),
+            y=alt.Y(
+                "Score:Q",
+                title="Score IsolationForest",
+                axis=alt.Axis(gridColor="#27272A", labelColor="#A1A1AA", titleColor="#A1A1AA"),
+            ),
+        )
+    )
+
+    points = (
+        alt.Chart(df)
+        .mark_circle(size=58, opacity=0.95)
+        .encode(
+            x="Ventana:Q",
+            y="Score:Q",
+            color=alt.Color("Severidad:N", scale=color_scale, legend=None),
+            tooltip=["ID", "Hora", "IP", "Score", "Severidad"],
+        )
+    )
+
+    threshold = (
+        alt.Chart(pd.DataFrame({"y": [-0.05]}))
+        .mark_rule(color="#EF4444", strokeDash=[4, 4], strokeWidth=1.2)
+        .encode(y="y:Q")
+    )
+
+    layered = (line + points + threshold).properties(height=250, background="transparent").configure_view(strokeWidth=0)
+    st.altair_chart(layered, use_container_width=True)
+
+
+def _render_8_features_chart(raw_features_json: Any) -> None:
+    """Renderiza el perfil real de 8 características extraído de features_json."""
+    feats = _parse_features_vector(raw_features_json)
+    specs = [
+        ("Packet Count (10s)", feats["packet_count"], max(250.0, feats["packet_count"])),
+        ("Byte Count", feats["byte_count"], max(150000.0, feats["byte_count"])),
+        ("Unique Dst IPs", feats["unique_dst_ips"], max(15.0, feats["unique_dst_ips"])),
+        ("Unique Dst Ports", feats["unique_dst_ports"], max(30.0, feats["unique_dst_ports"])),
+        ("SYN/ACK Ratio", feats["syn_ack_ratio"], max(5.0, feats["syn_ack_ratio"])),
+        ("Avg Packet Size (B)", feats["avg_packet_size"], 1500.0),
+        ("DNS Query Count", feats["dns_query_count"], max(40.0, feats["dns_query_count"])),
+        ("Max DNS Entropy (bits)", feats["max_dns_entropy"], 5.0),
+    ]
+
+    chart_rows = []
+    for label, val, cap in specs:
+        norm_pct = min(100.0, round((val / cap) * 100.0, 1)) if cap > 0 else 0.0
+        chart_rows.append(
+            {
+                "Caracteristica": label,
+                "ValorReal": round(val, 4),
+                "IntensidadPct": norm_pct,
+                "Etiqueta": f"{val:.2f}" if val >= 10 else f"{val:.4f}",
+            }
+        )
+
+    df = pd.DataFrame(chart_rows)
+    bars = (
+        alt.Chart(df)
+        .mark_bar(cornerRadiusTopRight=3, cornerRadiusBottomRight=3, color="#3B82F6")
+        .encode(
+            x=alt.X(
+                "IntensidadPct:Q",
+                scale=alt.Scale(domain=[0, 114]),
+                title="Magnitud relativa (%)",
+                axis=alt.Axis(gridColor="#27272A", labelColor="#A1A1AA", titleColor="#A1A1AA"),
+            ),
+            y=alt.Y(
+                "Caracteristica:N",
+                sort=None,
+                title=None,
+                axis=alt.Axis(labelColor="#E4E4E7"),
+            ),
+            tooltip=["Caracteristica", "ValorReal", "IntensidadPct"],
+        )
+    )
+    text = (
+        alt.Chart(df)
+        .mark_text(align="left", baseline="middle", dx=6, color="#D4D4D8", font="JetBrains Mono")
+        .encode(
+            x="IntensidadPct:Q",
+            y=alt.Y("Caracteristica:N", sort=None),
+            text="Etiqueta:N",
+        )
+    )
+    layered = (bars + text).properties(height=270, background="transparent").configure_view(strokeWidth=0)
+    st.altair_chart(layered, use_container_width=True)
+
+
+# ---------------------------------------------------------------------------
+# 7. Interfaz Principal Streamlit
+# ---------------------------------------------------------------------------
 
 
 def main() -> None:
-    is_dark = True
-    inject_tactical_theme(is_dark)
+    st.set_page_config(
+        page_title="Aegis SOC",
+        layout="wide",
+        initial_sidebar_state="expanded",
+    )
+    _inject_clean_ui_css()
 
-    user = render_auth_gate()
-    if user is None:
-        return
+    settings = load_settings()
+    if "db_path" not in st.session_state:
+        st.session_state["db_path"] = settings.get("database", {}).get("path", DEFAULT_DB_PATH)
+    if "chat_history" not in st.session_state:
+        st.session_state["chat_history"] = []
 
-    ollama_ok, ollama_models = check_ollama_online()
-    is_senior = "Senior" in user.get("role", "")
+    db_path = st.session_state["db_path"]
+    ensure_schema(db_path)
 
+    # -----------------------------------------------------------------------
+    # Sidebar Minimalista: Configuración + Acción Principal + Utilidades ocultas
+    # -----------------------------------------------------------------------
     with st.sidebar:
+        st.markdown("### Aegis SOC")
+        st.caption("Detección local y contención asistida")
 
-        try:
-            with sqlite3.connect(db_path) as _hconn:
-                _hconn.row_factory = sqlite3.Row
-                _has_hunt = _hconn.execute(
-                    "SELECT name FROM sqlite_master WHERE type='table' AND name='hunt_findings'"
-                ).fetchone()
-                if _has_hunt:
-                    _hrows = [
-                        dict(r)
-                        for r in _hconn.execute(
-                            "SELECT id, created_at, hunt_type, suspect_ip, target_ip, beacon_count, "
-                            "mean_interval_sec, cv_jitter, mitre_technique, confidence "
-                            "FROM hunt_findings ORDER BY id DESC LIMIT 20"
-                        ).fetchall()
-                    ]
-                    if _hrows:
-                        with st.expander(f"🎯 Hallazgos de Threat Hunting Proactivo ({len(_hrows)})", expanded=True):
-                            st.dataframe(_hrows, use_container_width=True, hide_index=True)
-        except Exception:
-            pass
-
-        st.markdown("### ◈ AEGIS LOCAL SOC")
-        st.markdown(f"**{user.get('full_name', 'Analista')}**")
-        st.caption(user.get("role", ""))
-
-        if ollama_ok:
-            model_tag = ollama_models[0] if ollama_models else "qwen2.5:7b"
-            st.success(f"◆ Ollama LLM Activo ({model_tag})")
-        else:
-            st.warning("◆ Ollama Offline (Modo Determinista)")
-
-        st.divider()
-        st.toggle("◐ Modo Oscuro", value=True, key="dark_mode")
-        db_label = st.selectbox("Base de Datos / Sede:", list(DEFAULT_DBS.keys()))
-        db_path = DEFAULT_DBS[db_label]
-        ensure_schema(db_path)
-
-        st.divider()
-        if st.button("⏻ Cerrar Sesión", use_container_width=True):
-            st.session_state["auth_user"] = None
+        workspace_mode = st.selectbox(
+            "Base de datos",
+            ["Producción (data/soc.db)", "Laboratorio (data/soc_staging.db)"],
+        )
+        selected_db = (
+            "data/soc.db"
+            if workspace_mode.startswith("Producción")
+            else "data/soc_staging.db"
+        )
+        if selected_db != db_path:
+            st.session_state["db_path"] = selected_db
+            db_path = selected_db
+            ensure_schema(db_path)
             st.rerun()
 
-    # Tira superior de telemetría de consola
-    llm_label = "OLLAMA_LOCAL" if ollama_ok else "DETERMINISTIC_CORE"
+        soar_mode = st.radio(
+            "Modo de ejecución SOAR",
+            ["Simulado (auditoría)", "Activo (firewall)"],
+            index=0,
+        )
+        active_mode_code = "ACTIVE" if soar_mode.startswith("Activo") else "SIMULATED"
+
+        use_ollama = st.checkbox("Usar modelo local Ollama (qwen2.5:7b)", value=False)
+
+        st.divider()
+
+        if st.button("Ejecutar triaje", type="primary", use_container_width=True):
+            res = run_autonomous_triage_pipeline(db_path=db_path, use_llm=use_ollama)
+            st.toast(f"Triaje completado: {res['triaged']} alertas, {res['proposals']} propuestas.")
+            st.rerun()
+
+        with st.expander("Herramientas y simulación", expanded=False):
+            if st.button("Simular escenario Purple Team", use_container_width=True):
+                try:
+                    from scripts.purple_team_sim import run_purple_team_replay
+
+                    sim_res = run_purple_team_replay(
+                        db_path=db_path,
+                        attacker_ip="192.168.1.214",
+                        target_ip="192.168.1.10",
+                        auto_triage=True,
+                        use_llm=use_ollama,
+                    )
+                    st.toast(f"Escenario inyectado: {sim_res.get('alerts_injected', 4)} alertas.")
+                except Exception as exc:
+                    st.error(f"Error en simulación: {exc}")
+                st.rerun()
+
+            if st.button("Ejecutar Threat Hunting", use_container_width=True):
+                try:
+                    from src.agents.hunter_agent import run_proactive_hunt
+
+                    h_res = run_proactive_hunt(db_path=db_path)
+                    f_cnt = h_res.get("findings_count", len(h_res.get("findings", [])))
+                    esc_cnt = h_res.get("soar_escalations", h_res.get("escalated", 0))
+                    st.toast(f"Threat Hunting: {f_cnt} hallazgos, {esc_cnt} escalados.")
+                except Exception as exc:
+                    st.error(f"Error en Threat Hunting: {exc}")
+                st.rerun()
+
+            if st.button("Actualizar inteligencia OSINT", use_container_width=True):
+                try:
+                    from src.cti.enricher import sync_osint_feeds
+
+                    cti_out = sync_osint_feeds(db_path=db_path)
+                    total_iocs = cti_out.get("total_synced", cti_out) if isinstance(cti_out, dict) else cti_out
+                    st.toast(f"Indicadores CTI sincronizados: {total_iocs}")
+                except Exception as exc:
+                    st.error(f"Error CTI: {exc}")
+
+            if st.button("Exportar informe ENS", use_container_width=True):
+                try:
+                    from scripts.export_incident_report import export_report_to_file
+
+                    rep_path = export_report_to_file(db_path=db_path, output_dir="reports")
+                    st.toast(f"Informe guardado en {rep_path}")
+                except Exception as exc:
+                    st.error(f"Error exportando informe: {exc}")
+
+    # -----------------------------------------------------------------------
+    # Cabecera Limpia + 4 KPIs Esenciales
+    # -----------------------------------------------------------------------
+    alerts = fetch_alerts(db_path, limit=300)
+    actions = fetch_proposed_actions(db_path, limit=250)
+    kpis = compute_soc_kpis(alerts, actions)
+
     st.markdown(
         f"""
-        <div class="cyber-console-strip">
-            <div><span class="sys">[SYS_TELEMETRY // GRID_01]</span> SUBNET: <span class="ok">192.168.1.0/24</span> &nbsp;|&nbsp; ML_MODEL: <span class="ok">ISOLATION_FOREST_8D</span> &nbsp;|&nbsp; ENGINE: <span class="ok">{llm_label}</span> &nbsp;|&nbsp; SOAR_LOCK: <span class="sys">HITL_ARMED</span></div>
-            <div><span class="ok">&gt;_</span> DB_TARGET: {db_path} // PACKET_WINDOW=10s // AUTH=PBKDF2_SHA256 // ZERO_CLOUD_LEAK</div>
+        <div class="soc-header">
+            <div>
+                <h1 class="soc-title">Centro de Operaciones de Seguridad</h1>
+                <p class="soc-subtitle">Detección de anomalías en red, clasificación MITRE ATT&amp;CK y aprobación humana</p>
+            </div>
+            <div class="soc-meta">{db_path} · SOAR {active_mode_code}</div>
         </div>
         """,
         unsafe_allow_html=True,
     )
 
-    st.markdown("# ◈ CENTRO DE OPERACIONES DE SEGURIDAD")
-    st.caption(
-        f"Sede: {db_label} · Pipeline Híbrido: 8-Feature Extractor -> IsolationForest -> Triaje MITRE -> SOAR HITL"
-    )
-
-    # Panel de Control Operativo en Vivo
-    with st.container(border=True):
-        st.markdown("**// Pipeline Operativo en Vivo (Etapa 1 ML + Etapa 2 Agentes)**")
-        b1, b2, b3, b4 = st.columns(4)
-        with b1:
-            if st.button("[01] Analizar PCAP (IsolationForest)", use_container_width=True):
-                n_new = run_stage1_ml_pcap(db_path)
-                st.toast(f"Etapa 1 ML completada: {n_new} anomalías detectadas.")
-                st.rerun()
-        with b2:
-            if st.button("[02] Ejecutar Triaje Tier-1", use_container_width=True):
-                n_triaged = run_stage2_triage(db_path, use_llm=ollama_ok)
-                st.toast(f"Etapa 2 Triaje completada: {n_triaged} alertas clasificadas.")
-            if st.button("🌐 Sincronizar Feeds CTI", use_container_width=True):
-                cti_stats = sync_osint_feeds(db_path=db_path)
-                cti_hits = enrich_triaged_alerts_with_cti(db_path)
-                st.toast(f"CTI actualizado: {cti_stats.get('total_synced', 0)} IOCs | {cti_hits} alertas elevadas.")
-            if st.button("🎯 Lanzar Threat Hunt", use_container_width=True):
-                hunt_res = run_proactive_hunt(db_path=db_path)
-                st.toast(f"Threat Hunt: {hunt_res.get('findings_count', 0)} hallazgos | {hunt_res.get('soar_escalations', 0)} propuestas SOAR.")
-                st.rerun()
-        with b3:
-            if st.button("[03] Simular Kill Chain (4 Fases)", use_container_width=True, disabled=not is_senior):
-                simulate_kill_chain_4phases(db_path)
-                st.toast("Simulación Purple Team de 4 fases inyectada.")
-                st.rerun()
-        with b4:
-            if st.button("[00] Reiniciar Entorno Demo", use_container_width=True, disabled=not is_senior):
-                reset_demo_db(db_path)
-                st.toast("Entorno reiniciado.")
-                st.rerun()
-
-    alerts = load_alerts(db_path)
-    actions = load_actions(db_path)
-
-    total_alerts = len(alerts)
-    high_crit = sum(1 for a in alerts if str(a.get("severity")).upper() in ("HIGH", "CRITICAL"))
-    pending_soar = sum(1 for act in actions if str(act.get("approval_status")).upper() == "PENDING")
-    triaged_cnt = sum(1 for a in alerts if str(a.get("status")).upper() in ("TRIAGED", "RESOLVED"))
-    coverage = int(round((triaged_cnt / total_alerts) * 100)) if total_alerts else 0
-
     k1, k2, k3, k4 = st.columns(4)
-    k1.metric("ALERTAS ML", str(total_alerts), "Ventanas anómalas (10s)")
-    k2.metric("ALTA / CRÍTICA", str(high_crit), "Incidentes prioritarios")
-    k3.metric("PENDIENTES SOAR", str(pending_soar), "Esperando firma humana")
-    k4.metric("COBERTURA TRIAJE", f"{coverage}%", "Clasificación MITRE")
+    k1.metric("Alertas totales", kpis["total_alerts"])
+    k2.metric("Alta y crítica", kpis["high_critical"], f"{kpis['critical_count']} críticas · {kpis['high_count']} altas")
+    k3.metric("Cobertura de triaje", f"{kpis['triage_coverage_pct']}%", f"{kpis['triaged_alerts']} procesadas")
+    k4.metric("Pendientes de aprobación", kpis["pending_actions"], f"{kpis['executed_actions']} aplicadas")
 
-    # Consola de ejecución en tiempo real
-    logs = st.session_state.get("telemetry_logs", [])
-    if logs:
-        with st.expander("▸ Consola de Telemetría ML & Agentes en Vivo", expanded=False):
-            st.code("\n".join(logs[:12]), language="text")
-
-    tab_kc, tab_soar, tab_chat = st.tabs(
+    # -----------------------------------------------------------------------
+    # 4 Pestañas Enfocadas (Sin emojis ni sobrecarga)
+    # -----------------------------------------------------------------------
+    tab_overview, tab_soar, tab_forensics, tab_assistant = st.tabs(
         [
-            "▸ Kill Chain, ML y Gráficas",
-            "▸ Contención SOAR y Auditoría ENS",
-            "▸ Copiloto SOC Local",
+            "Resumen y captura",
+            f"Contención ({kpis['pending_actions']})",
+            "Análisis forense",
+            "Copiloto y auditoría",
         ]
     )
 
-    # -----------------------------------------------------------------------
-    # PESTAÑA 1: KILL CHAIN SVG + INSPECTOR 8 FEATURES + GRÁFICAS ALTAIR
-    # -----------------------------------------------------------------------
-    with tab_kc:
-        st.markdown("## ▸ CADENA DE ATAQUE (KILL CHAIN) E INSPECTOR DE 8 CARACTERÍSTICAS ML")
-        if not alerts:
-            st.info("No hay alertas registradas todavía. Pulsa [01] Analizar PCAP o [03] Simular Kill Chain arriba.")
-        else:
-            ips = sorted({str(a["src_ip"]) for a in alerts})
-            default_idx = ips.index("192.168.1.214") if "192.168.1.214" in ips else 0
-            selected_ip = st.selectbox("IP Origen bajo inspección:", ips, index=default_idx)
-            ip_alerts = [a for a in alerts if str(a["src_ip"]) == selected_ip]
-            ip_actions = [act for act in actions if str(act["target_ip"]) == selected_ip]
-
-            def match_phase(code_prefix: str) -> list[dict[str, Any]]:
-                return [a for a in ip_alerts if code_prefix in str(a.get("mitre_technique") or "")]
-
-            p1 = match_phase("T1046")
-            p2 = match_phase("T1110")
-            p3 = match_phase("T1071")
-            p4 = match_phase("T1048")
-            p5_pending = any(act.get("approval_status") == "PENDING" for act in ip_actions)
-            p5_exec = any(act.get("approval_status") == "EXECUTED" for act in ip_actions)
-
-            card_bg = "#071324" if is_dark else "#FFFFFF"
-            txt_main = "#F8FAFC" if is_dark else "#0F172A"
-            txt_sub = "#94A3B8" if is_dark else "#475569"
-
-            def node_style(active: bool, is_containment: bool = False) -> tuple[str, str, str]:
-                if is_containment:
-                    if p5_exec:
-                        return ("#00FF9C", "rgba(0,255,156,0.14)" if is_dark else "#ECFDF5", "EXECUTED")
-                    if p5_pending:
-                        return ("#00C8FF", "rgba(0,200,255,0.14)" if is_dark else "#EFF6FF", "PENDING")
-                    return ("#475569", card_bg, "IDLE")
-                if active:
-                    return ("#F43F5E", "rgba(244,63,94,0.14)" if is_dark else "#FFF1F2", "DETECTADO")
-                return ("#334155", card_bg, "SIN EVIDENCIA")
-
-            s1 = node_style(bool(p1))
-            s2 = node_style(bool(p2))
-            s3 = node_style(bool(p3))
-            s4 = node_style(bool(p4))
-            s5 = node_style(False, is_containment=True)
-
-            svg_html = f"""
-            <div style="display:flex;justify-content:center;margin:10px 0 14px 0;overflow-x:auto;">
-            <svg width="960" height="122" viewBox="0 0 960 122" xmlns="http://www.w3.org/2000/svg">
-              <defs>
-                <marker id="arr" markerWidth="8" markerHeight="8" refX="6" refY="3" orient="auto">
-                  <path d="M0,0 L0,6 L7,3 z" fill="#00C8FF"/>
-                </marker>
-              </defs>
-              <g transform="translate(10,12)">
-                <rect width="166" height="96" rx="6" fill="{s1[1]}" stroke="{s1[0]}" stroke-width="1.8"/>
-                <text x="14" y="24" fill="{txt_sub}" font-family="monospace" font-size="11">FASE 1 · T1046</text>
-                <text x="14" y="48" fill="{txt_main}" font-family="sans-serif" font-weight="700" font-size="14">Reconocimiento</text>
-                <text x="14" y="76" fill="{s1[0]}" font-family="monospace" font-weight="700" font-size="11">{s1[2]} ({len(p1)})</text>
-              </g>
-              <line x1="180" y1="60" x2="202" y2="60" stroke="#00C8FF" stroke-width="1.8" stroke-dasharray="4,3" marker-end="url(#arr)"/>
-              <g transform="translate(206,12)">
-                <rect width="166" height="96" rx="6" fill="{s2[1]}" stroke="{s2[0]}" stroke-width="1.8"/>
-                <text x="14" y="24" fill="{txt_sub}" font-family="monospace" font-size="11">FASE 2 · T1110</text>
-                <text x="14" y="48" fill="{txt_main}" font-family="sans-serif" font-weight="700" font-size="14">Fuerza Bruta</text>
-                <text x="14" y="76" fill="{s2[0]}" font-family="monospace" font-weight="700" font-size="11">{s2[2]} ({len(p2)})</text>
-              </g>
-              <line x1="376" y1="60" x2="398" y2="60" stroke="#00C8FF" stroke-width="1.8" stroke-dasharray="4,3" marker-end="url(#arr)"/>
-              <g transform="translate(402,12)">
-                <rect width="166" height="96" rx="6" fill="{s3[1]}" stroke="{s3[0]}" stroke-width="1.8"/>
-                <text x="14" y="24" fill="{txt_sub}" font-family="monospace" font-size="11">FASE 3 · T1071.004</text>
-                <text x="14" y="48" fill="{txt_main}" font-family="sans-serif" font-weight="700" font-size="14">Túnel / C2 DNS</text>
-                <text x="14" y="76" fill="{s3[0]}" font-family="monospace" font-weight="700" font-size="11">{s3[2]} ({len(p3)})</text>
-              </g>
-              <line x1="572" y1="60" x2="594" y2="60" stroke="#00C8FF" stroke-width="1.8" stroke-dasharray="4,3" marker-end="url(#arr)"/>
-              <g transform="translate(598,12)">
-                <rect width="166" height="96" rx="6" fill="{s4[1]}" stroke="{s4[0]}" stroke-width="1.8"/>
-                <text x="14" y="24" fill="{txt_sub}" font-family="monospace" font-size="11">FASE 4 · T1048</text>
-                <text x="14" y="48" fill="{txt_main}" font-family="sans-serif" font-weight="700" font-size="14">Exfiltración</text>
-                <text x="14" y="76" fill="{s4[0]}" font-family="monospace" font-weight="700" font-size="11">{s4[2]} ({len(p4)})</text>
-              </g>
-              <line x1="768" y1="60" x2="790" y2="60" stroke="#00C8FF" stroke-width="1.8" stroke-dasharray="4,3" marker-end="url(#arr)"/>
-              <g transform="translate(794,12)">
-                <rect width="156" height="96" rx="6" fill="{s5[1]}" stroke="{s5[0]}" stroke-width="1.8"/>
-                <text x="14" y="24" fill="{txt_sub}" font-family="monospace" font-size="11">FASE 5 · SOAR HITL</text>
-                <text x="14" y="48" fill="{txt_main}" font-family="sans-serif" font-weight="700" font-size="14">Contención</text>
-                <text x="14" y="76" fill="{s5[0]}" font-family="monospace" font-weight="700" font-size="11">{s5[2]}</text>
-              </g>
-            </svg>
-            </div>
-            """
-            st.markdown(svg_html, unsafe_allow_html=True)
-
-            selected_phase = st.session_state.setdefault("kc_phase", "Reconocimiento")
-            pb1, pb2, pb3, pb4, pb5 = st.columns(5)
-            if pb1.button("◆ Reconocimiento", use_container_width=True):
-                selected_phase = st.session_state["kc_phase"] = "Reconocimiento"
-            if pb2.button("◆ Fuerza Bruta", use_container_width=True):
-                selected_phase = st.session_state["kc_phase"] = "Fuerza Bruta"
-            if pb3.button("◆ Túnel / C2 DNS", use_container_width=True):
-                selected_phase = st.session_state["kc_phase"] = "Túnel / C2 DNS"
-            if pb4.button("◆ Exfiltración", use_container_width=True):
-                selected_phase = st.session_state["kc_phase"] = "Exfiltración"
-            if pb5.button("◈ Contención", use_container_width=True):
-                selected_phase = st.session_state["kc_phase"] = "Contención"
-
-            phase_map = {
-                "Reconocimiento": (p1, "FASE 1 — T1046: Reconocimiento", "Escaneo de puertos y servicios activos en la subred"),
-                "Fuerza Bruta": (p2, "FASE 2 — T1110: Fuerza Bruta", "Intentos repetitivos de autenticación sobre servicios expuestos"),
-                "Túnel / C2 DNS": (p3, "FASE 3 — T1071.004: Túnel / C2 DNS", "Subdominios generados algorítmicamente (alta entropía Shannon)"),
-                "Exfiltración": (p4, "FASE 4 — T1048: Exfiltración", "Transferencia saliente anómala fuera de la subred local"),
-                "Contención": (ip_alerts, "FASE 5 — SOAR HITL: Contención", "Aislamiento de host sujeto a aprobación humana"),
-            }
-            target_list, phase_title, phase_desc = phase_map.get(selected_phase, (ip_alerts, "Inspector", ""))
-            inspected = target_list[0] if target_list else ip_alerts[0]
-
-            with st.container(border=True):
-                st.markdown(f"### {phase_title}")
-                st.caption(phase_desc)
-                c_left, c_right = st.columns([1.05, 1.35])
-                with c_left:
-                    m1, m2 = st.columns(2)
-                    sev_val = str(inspected.get("severity") or "NEW")
-                    score_val = float(inspected.get("anomaly_score", -0.15))
-                    risk_idx = min(100.0, max(10.0, round(abs(score_val) * 260.0, 1)))
-                    m1.metric("Severidad", sev_val)
-                    m2.metric("Índice Riesgo", f"{risk_idx}/100")
-                    st.markdown(f"**Score IsolationForest:** `{score_val:.4f}`")
-                    st.markdown(f"**Diagnóstico:** {inspected.get('agent_summary') or 'Pendiente de triaje Tier-1.'}")
-
-                with c_right:
-                    st.markdown("**Vector de 8 Características Extraídas (Ventana 10s)**")
-                    feats = json.loads(inspected.get("features_json") or "{}")
-                    norm_rows = [
-                        {"Métrica": "Puertos Destino Únicos", "Valor (%)": min(100.0, float(feats.get("unique_dst_ports", 0)))},
-                        {"Métrica": "Ratio SYN/ACK", "Valor (%)": min(100.0, float(feats.get("syn_ack_ratio", 0)))},
-                        {"Métrica": "Entropía DNS Máx (bits)", "Valor (%)": min(100.0, (float(feats.get("max_dns_entropy", 0)) / 5.0) * 100.0)},
-                        {"Métrica": "Consultas DNS (10s)", "Valor (%)": min(100.0, float(feats.get("dns_query_count", 0)) * 3.0)},
-                        {"Métrica": "Paquetes / Ventana 10s", "Valor (%)": min(100.0, (float(feats.get("packet_count", 0)) / 10.0))},
-                        {"Métrica": "Bytes Salientes", "Valor (%)": min(100.0, (float(feats.get("byte_count", 0)) / 15000.0))},
-                        {"Métrica": "Tamaño Medio Paquete (B)", "Valor (%)": min(100.0, (float(feats.get("avg_packet_size", 0)) / 15.0))},
-                        {"Métrica": "IPs Destino Únicas", "Valor (%)": min(100.0, float(feats.get("unique_dst_ips", 0)) * 10.0)},
-                    ]
-                    df_feat = pd.DataFrame(norm_rows)
-                    chart_bg = "#06101E" if is_dark else "#FFFFFF"
-                    axis_clr = "#CBD5E1" if is_dark else "#0F172A"
-                    grid_clr = "#1E293B" if is_dark else "#E2E8F0"
-                    bar_clr = "#00FF9C" if is_dark else "#06557F"
-
-                    feat_chart = (
-                        alt.Chart(df_feat)
-                        .mark_bar(color=bar_clr, cornerRadiusEnd=3)
-                        .encode(
-                            x=alt.X("Valor (%):Q", scale=alt.Scale(domain=[0, 100]), title="Nivel Relativo (%)"),
-                            y=alt.Y("Métrica:N", sort=None, title=None),
-                            tooltip=["Métrica", "Valor (%)"],
-                        )
-                        .properties(height=215, background=chart_bg)
-                        .configure_axis(labelColor=axis_clr, titleColor=axis_clr, gridColor=grid_clr)
-                        .configure_view(strokeWidth=0)
-                    )
-                    st.altair_chart(feat_chart, use_container_width=True)
-
-            st.markdown("## ▸ ANALÍTICA DE RIESGO Y TÉCNICAS MITRE ATT&CK")
-            g1, g2 = st.columns(2)
-            chart_bg = "#06101E" if is_dark else "#FFFFFF"
-            axis_clr = "#CBD5E1" if is_dark else "#0F172A"
-            grid_clr = "#1E293B" if is_dark else "#E2E8F0"
-
-            with g1:
-                st.markdown("**Índice de Riesgo por Ventana Anómala (0 – 100)**")
-                df_risk = pd.DataFrame(
-                    [
-                        {
-                            "ID": f"#{a['id']}",
-                            "Riesgo": min(100.0, max(10.0, round(abs(float(a["anomaly_score"])) * 260.0, 1))),
-                            "IP": a["src_ip"],
-                        }
-                        for a in reversed(alerts[:20])
-                    ]
-                )
-                area_chart = (
-                    alt.Chart(df_risk)
-                    .mark_area(
-                        line={"color": "#00C8FF" if is_dark else "#06557F"},
-                        color=alt.Gradient(
-                            gradient="linear",
-                            stops=[
-                                alt.GradientStop(color="rgba(0,255,156,0.45)" if is_dark else "rgba(6,85,127,0.35)", offset=0),
-                                alt.GradientStop(color="rgba(6,16,30,0.05)" if is_dark else "rgba(255,255,255,0.05)", offset=1),
-                            ],
-                            x1=1,
-                            x2=1,
-                            y1=1,
-                            y2=0,
-                        ),
-                    )
-                    .encode(
-                        x=alt.X("ID:N", title="Ventana"),
-                        y=alt.Y("Riesgo:Q", scale=alt.Scale(domain=[0, 100]), title="Riesgo (0-100)"),
-                        tooltip=["ID", "IP", "Riesgo"],
-                    )
-                    .properties(height=230, background=chart_bg)
-                    .configure_axis(labelColor=axis_clr, titleColor=axis_clr, gridColor=grid_clr)
-                    .configure_view(strokeWidth=0)
-                )
-                st.altair_chart(area_chart, use_container_width=True)
-
-            with g2:
-                st.markdown("**Distribución por Técnica MITRE ATT&CK**")
-                df_mitre = pd.DataFrame(
-                    [
-                        {
-                            "Técnica": str(a.get("mitre_technique") or "Sin Clasificar")[:38],
-                            "Severidad": str(a.get("severity") or "NEW"),
-                            "Conteo": 1,
-                        }
-                        for a in alerts
-                    ]
-                )
-                mitre_chart = (
-                    alt.Chart(df_mitre)
-                    .mark_bar(cornerRadiusEnd=3)
-                    .encode(
-                        x=alt.X("sum(Conteo):Q", title="Alertas"),
-                        y=alt.Y("Técnica:N", sort="-x", title=None),
-                        color=alt.Color(
-                            "Severidad:N",
-                            scale=alt.Scale(
-                                domain=["CRITICAL", "HIGH", "MEDIUM", "LOW", "NEW"],
-                                range=["#F43F5E", "#F59E0B", "#00C8FF", "#10BA71", "#64748B"],
-                            ),
-                        ),
-                        tooltip=["Técnica", "Severidad", "sum(Conteo)"],
-                    )
-                    .properties(height=230, background=chart_bg)
-                    .configure_axis(labelColor=axis_clr, titleColor=axis_clr, gridColor=grid_clr)
-                    .configure_legend(labelColor=axis_clr, titleColor=axis_clr)
-                    .configure_view(strokeWidth=0)
-                )
-                st.altair_chart(mitre_chart, use_container_width=True)
-
-    # -----------------------------------------------------------------------
-    # PESTAÑA 2: CONTENCIÓN SOAR HUMAN-IN-THE-LOOP Y AUDITORÍA ENS
-    # -----------------------------------------------------------------------
-    with tab_soar:
-        st.markdown("## ▸ COLA DE CONTENCIÓN SOAR (HUMAN-IN-THE-LOOP)")
-        pending_list = [a for a in actions if a.get("approval_status") == "PENDING"]
-        if not pending_list:
-            st.info("No hay acciones pendientes de firma humana.")
-        else:
-            for act in pending_list:
-                with st.container(border=True):
-                    st.markdown(f"**Acción #{act['id']} · {act['action_type']} -> `{act['target_ip']}`**")
-                    st.code(act["command_preview"], language="bash")
-                    st.caption(act["rationale"])
-                    c_ok, c_no, _ = st.columns([1, 1, 3])
-                    now_ts = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
-                    if c_ok.button(
-                        f"✓ Aprobar y Aplicar #{act['id']}",
-                        key=f"app_{act['id']}",
-                        disabled=not is_senior,
-                    ):
-                        with sqlite3.connect(db_path) as conn:
-                            conn.execute(
-                                """
-                                UPDATE proposed_actions
-                                SET approval_status = 'EXECUTED', reviewed_by = ?, reviewed_at = ?
-                                WHERE id = ?
-                                """,
-                                (user["username"], now_ts, int(act["id"])),
-                            )
-                            conn.execute(
-                                "UPDATE alerts SET status = 'RESOLVED' WHERE id = ?",
-                                (int(act["alert_id"]),),
-                            )
-                            conn.commit()
-                        log_telemetry(f"SOAR_EXECUTED // Acción #{act['id']} aplicada sobre {act['target_ip']} por {user['username']}")
-                        st.rerun()
-
-                    if c_no.button(
-                        f"✕ Descartar #{act['id']}",
-                        key=f"rej_{act['id']}",
-                        disabled=not is_senior,
-                    ):
-                        with sqlite3.connect(db_path) as conn:
-                            conn.execute(
-                                """
-                                UPDATE proposed_actions
-                                SET approval_status = 'REJECTED', reviewed_by = ?, reviewed_at = ?
-                                WHERE id = ?
-                                """,
-                                (user["username"], now_ts, int(act["id"])),
-                            )
-                            conn.commit()
-                        log_telemetry(f"SOAR_REJECTED // Acción #{act['id']} descartada por {user['username']}")
-                        st.rerun()
-
-        st.markdown("## ▸ TRAZABILIDAD Y EXPORTACIÓN ENS (RD 311/2022)")
-        if actions:
-            st.dataframe(pd.DataFrame(actions), use_container_width=True, hide_index=True)
-
-        report_lines = [
-            "# INFORME EJECUTIVO DE INCIDENTES Y TRAZABILIDAD ENS (RD 311/2022)",
-            f"- **Fecha de generación (UTC):** {datetime.now(timezone.utc).strftime('%Y-%m-%d %H:%M:%S')}",
-            f"- **Analista / Auditor:** {user.get('full_name')} ({user.get('role')})",
-            f"- **Base de datos auditada:** `{db_path}`",
-            f"- **Total alertas ML:** {total_alerts} | **Alta/Crítica:** {high_crit} | **Acciones SOAR:** {len(actions)}",
-            "",
-            "## Resumen de Incidentes Clasificados",
-        ]
-        for a in alerts[:25]:
-            report_lines.append(
-                f"- **Alerta #{a['id']}** | IP: `{a['src_ip']}` | Severidad: `{a.get('severity')}` | MITRE: `{a.get('mitre_technique')}` | {a.get('agent_summary')}"
+    # =======================================================================
+    # TAB 1: RESUMEN Y CAPTURA EN VIVO
+    # =======================================================================
+    with tab_overview:
+        with st.expander("Captura de tráfico en vivo (tshark)", expanded=False):
+            ifaces = _detect_network_interfaces()
+            c_if, c_dur, c_win, c_btn = st.columns([2.4, 1.0, 1.0, 1.4])
+            sel_iface_idx = c_if.selectbox(
+                "Interfaz de red",
+                range(len(ifaces)),
+                format_func=lambda i: ifaces[i][1],
             )
-        st.download_button(
-            "▤ Descargar Informe Ejecutivo ENS (.md)",
-            data="\n".join(report_lines),
-            file_name="informe_auditoria_ens_aegis_soc.md",
-            mime="text/markdown",
+            cap_dur = c_dur.number_input("Segundos", min_value=3, max_value=60, value=8, step=1)
+            cap_win = c_win.number_input("Ventanas", min_value=1, max_value=10, value=1, step=1)
+            c_btn.markdown("<div style='height: 1.7rem;'></div>", unsafe_allow_html=True)
+
+            if c_btn.button("Iniciar captura", type="primary", use_container_width=True):
+                chosen_id, chosen_label = ifaces[sel_iface_idx]
+                with st.spinner(f"Capturando en {chosen_label}..."):
+                    cap_res = _run_live_tshark_capture(
+                        db_path=db_path,
+                        interface_id=chosen_id,
+                        duration_sec=int(cap_dur),
+                        windows_count=int(cap_win),
+                    )
+                    tri_res = run_autonomous_triage_pipeline(db_path=db_path, use_llm=use_ollama)
+                st.toast(
+                    f"Captura finalizada: {cap_res['packets']} paquetes, {tri_res['triaged']} alertas triadas."
+                )
+                st.rerun()
+
+        col_c1, col_c2 = st.columns(2, gap="large")
+        with col_c1:
+            st.markdown("#### Técnicas detectadas (MITRE ATT&CK)")
+            _render_mitre_altair_chart(alerts)
+        with col_c2:
+            st.markdown("#### Evolución del score de anomalía")
+            _render_anomaly_timeline_chart(alerts)
+
+        st.markdown("#### Incidencias recientes")
+        f_col1, f_col2 = st.columns([1.2, 3.8])
+        sev_filter = f_col1.selectbox(
+            "Filtrar por severidad",
+            ["Todas", "Alta y Crítica", "Crítica", "Alta", "Media"],
+            label_visibility="collapsed",
         )
 
-    # -----------------------------------------------------------------------
-    # PESTAÑA 3: COPILOTO SOC LOCAL (OLLAMA)
-    # -----------------------------------------------------------------------
-    with tab_chat:
-        st.markdown("## ▸ COPILOTO DE INVESTIGACIÓN SOC (100 % LOCAL)")
-        chat_hist = st.session_state.setdefault("soc_chat", [])
-        for msg in chat_hist:
+        filtered_alerts = alerts
+        if sev_filter == "Alta y Crítica":
+            filtered_alerts = [a for a in alerts if str(a.get("severity") or "").upper() in ("HIGH", "CRITICAL")]
+        elif sev_filter == "Crítica":
+            filtered_alerts = [a for a in alerts if str(a.get("severity") or "").upper() == "CRITICAL"]
+        elif sev_filter == "Alta":
+            filtered_alerts = [a for a in alerts if str(a.get("severity") or "").upper() == "HIGH"]
+        elif sev_filter == "Media":
+            filtered_alerts = [a for a in alerts if str(a.get("severity") or "").upper() == "MEDIUM"]
+
+        if filtered_alerts:
+            table_rows = []
+            for a in filtered_alerts[:60]:
+                table_rows.append(
+                    {
+                        "ID": a.get("id"),
+                        "Hora": str(a.get("timestamp") or a.get("created_at") or "")[:19].replace("T", " "),
+                        "IP origen": a.get("src_ip"),
+                        "Score": round(float(a.get("anomaly_score") or 0.0), 4),
+                        "Severidad": str(a.get("severity") or "NEW").upper(),
+                        "Estado": str(a.get("status") or "NEW").upper(),
+                        "Técnica MITRE": str(a.get("mitre_technique") or "Pendiente")[:44],
+                        "Diagnóstico": str(a.get("agent_summary") or "")[:95],
+                    }
+                )
+            st.dataframe(pd.DataFrame(table_rows), use_container_width=True, hide_index=True)
+        else:
+            st.info("No hay incidencias que coincidan con el filtro seleccionado.")
+
+    # =======================================================================
+    # TAB 2: CONTENCIÓN (SOAR) Y PLAYBOOKS MITRE D3FEND
+    # =======================================================================
+    with tab_soar:
+        pending_list = [p for p in actions if str(p.get("approval_status") or "").upper() == "PENDING"]
+        history_list = [p for p in actions if str(p.get("approval_status") or "").upper() != "PENDING"]
+
+        head_l, head_r = st.columns([3.0, 1.4])
+        head_l.markdown("#### Propuestas pendientes de aprobación")
+        if pending_list and head_r.button("Actualizar playbooks a D3FEND", use_container_width=True):
+            n_up = _upgrade_pending_soar_to_d3fend(db_path=db_path, use_llm=use_ollama)
+            st.toast(f"{n_up} propuestas actualizadas a MITRE D3FEND.")
+            st.rerun()
+
+        if not pending_list:
+            st.info("No hay acciones de contención pendientes de revisión.")
+        else:
+            for prop in pending_list:
+                pid = int(prop["id"])
+                tip = str(prop.get("target_ip") or "N/A")
+                atype = str(prop.get("action_type") or "BLOCK_IP")
+                cmd = str(prop.get("command_preview") or prop.get("firewall_command") or "")
+                rat = str(prop.get("rationale") or prop.get("justification") or "")
+                sev_tag = str(prop.get("alert_severity") or "HIGH").upper()
+
+                with st.container(border=True):
+                    top_l, top_r = st.columns([3.2, 1.3])
+                    top_l.markdown(f"**Propuesta #{pid}** · `{tip}` · {sev_tag}")
+                    top_r.caption(f"{atype} · {str(prop.get('created_at') or '')[:16].replace('T', ' ')}")
+                    st.write(rat)
+                    with st.expander("Ver comandos de mitigación", expanded=False):
+                        st.code(cmd, language="bash")
+
+                    b_app, b_rej, _ = st.columns([1.1, 1.1, 3.2])
+                    if b_app.button("Aprobar y aplicar", key=f"app_{pid}", type="primary", use_container_width=True):
+                        msg = apply_human_decision(db_path, pid, "EXECUTED", mode=active_mode_code)
+                        st.toast(msg)
+                        st.rerun()
+                    if b_rej.button("Rechazar", key=f"rej_{pid}", use_container_width=True):
+                        msg = apply_human_decision(db_path, pid, "REJECTED", mode=active_mode_code)
+                        st.toast(msg)
+                        st.rerun()
+
+        with st.expander("Simulador de arquitectura defensiva (MITRE D3FEND)", expanded=False):
+            if alerts:
+                labels = [
+                    f"#{a['id']} · {a.get('src_ip')} · {str(a.get('severity') or 'NEW').upper()} · {a.get('mitre_technique') or 'Sin clasificar'}"
+                    for a in alerts[:30]
+                ]
+                sel_a_idx = st.selectbox(
+                    "Incidente base",
+                    range(len(labels)),
+                    format_func=lambda i: labels[i],
+                )
+                chosen_alert = alerts[sel_a_idx]
+                chosen_feats = _parse_features_vector(chosen_alert.get("features_json"))
+                try:
+                    from src.agents.mitigation_architect import generate_adaptive_defense_playbook
+
+                    pb = generate_adaptive_defense_playbook(
+                        src_ip=str(chosen_alert.get("src_ip") or "0.0.0.0"),
+                        mitre_technique=str(chosen_alert.get("mitre_technique") or "T1046 - Network Service Discovery"),
+                        features=chosen_feats,
+                        db_path=db_path,
+                        use_llm=use_ollama,
+                    )
+                    m1, m2, m3 = st.columns(3)
+                    m1.metric("Vector", pb.attack_vector)
+                    m2.metric("Contramedida D3FEND", pb.mitre_d3fend.split("(")[0].strip())
+                    m3.metric("Alcance", f"{pb.scope} ({pb.target_cidr})")
+                    st.caption(pb.system_vulnerability)
+                    col_fw, col_kern = st.columns(2)
+                    with col_fw:
+                        st.markdown("**Reglas perimetrales**")
+                        st.code("\n".join(pb.firewall_rules), language="bash")
+                    with col_kern:
+                        st.markdown("**Endurecimiento del sistema**")
+                        st.code("\n".join(pb.kernel_hardening), language="bash")
+                except Exception as exc:
+                    st.info(f"Simulador no disponible: {exc}")
+
+        if history_list:
+            with st.expander(f"Historial de decisiones ({len(history_list)})", expanded=False):
+                hist_df = pd.DataFrame(
+                    [
+                        {
+                            "ID": p.get("id"),
+                            "Estado": p.get("approval_status"),
+                            "Objetivo": p.get("target_ip"),
+                            "Tipo": p.get("action_type"),
+                            "Fecha": str(p.get("executed_at") or p.get("created_at") or "-")[:19].replace("T", " "),
+                            "Comando": str(p.get("command_preview") or p.get("firewall_command") or "")[:85],
+                        }
+                        for p in history_list[:50]
+                    ]
+                )
+                st.dataframe(hist_df, use_container_width=True, hide_index=True)
+
+    # =======================================================================
+    # TAB 3: ANÁLISIS FORENSE (VECTOR DE 8 CARACTERÍSTICAS ML)
+    # =======================================================================
+    with tab_forensics:
+        st.markdown("#### Descomposición del vector de telemetría (8 características)")
+        if not alerts:
+            st.info("No hay alertas disponibles para inspeccionar.")
+        else:
+            opt_labels = [
+                f"Alerta #{a['id']} · {a.get('src_ip')} · Score {float(a.get('anomaly_score') or 0.0):.4f} · {a.get('severity') or 'NEW'}"
+                for a in alerts[:50]
+            ]
+            chosen_idx = st.selectbox(
+                "Seleccionar alerta",
+                range(len(opt_labels)),
+                format_func=lambda i: opt_labels[i],
+            )
+            inspected = alerts[chosen_idx]
+            parsed_vec = _parse_features_vector(inspected.get("features_json"))
+
+            col_v1, col_v2 = st.columns([1.45, 1.0], gap="large")
+            with col_v1:
+                _render_8_features_chart(inspected.get("features_json"))
+            with col_v2:
+                vec_df = pd.DataFrame(
+                    [{"Característica": k, "Valor": round(v, 4)} for k, v in parsed_vec.items()]
+                )
+                st.dataframe(vec_df, use_container_width=True, hide_index=True)
+                st.caption(inspected.get("agent_summary") or "Pendiente de triaje.")
+
+    # =======================================================================
+    # TAB 4: COPILOTO Y AUDITORÍA ENS
+    # =======================================================================
+    with tab_assistant:
+        st.markdown("#### Consulta al copiloto SOC")
+        for msg in st.session_state["chat_history"]:
             with st.chat_message(msg["role"]):
                 st.markdown(msg["content"])
 
-        prompt = st.chat_input("Pregunta sobre alertas activas, IPs sospechosas o técnicas MITRE ATT&CK...")
-        if prompt:
-            chat_hist.append({"role": "user", "content": prompt})
+        user_prompt = st.chat_input("Pregunta sobre alertas activas, IPs sospechosas o estado de contención...")
+        if user_prompt:
+            st.session_state["chat_history"].append({"role": "user", "content": user_prompt})
             with st.chat_message("user"):
-                st.markdown(prompt)
+                st.markdown(user_prompt)
 
-            reply = ""
-            if ollama_ok:
-                try:
-                    from src.agents.assistant_agent import assistant_agent
-
-                    deps = build_agent_deps(db_path)
-                    res = asyncio.run(assistant_agent.run(prompt, deps=deps))
-                    reply = str(res.output)
-                except Exception as exc:
-                    reply = f"[Modo Respaldo] Error consultando agente Ollama ({exc}). Resumen local: {total_alerts} alertas registradas ({high_crit} de severidad Alta/Crítica) y {pending_soar} acciones pendientes de aprobación."
-            else:
-                reply = f"[Ollama Offline] Resumen directo de `{db_path}`: **{total_alerts}** ventanas anómalas detectadas, **{high_crit}** incidentes de severidad Alta/Crítica y **{pending_soar}** acciones esperando firma humana."
-
-            chat_hist.append({"role": "assistant", "content": reply})
             with st.chat_message("assistant"):
-                st.markdown(reply)
+                with st.spinner("Analizando telemetría..."):
+                    reply_text = ""
+                    try:
+                        from src.agents.assistant_agent import assistant_agent
+                        from src.agents.tools import SOCDependencies
+
+                        settings_wl = tuple(
+                            load_settings().get("network", {}).get("whitelist_ips", ["127.0.0.1"])
+                        )
+                        deps = SOCDependencies(
+                            db_path=db_path,
+                            known_devices_path=KNOWN_DEVICES_PATH,
+                            whitelist_ips=settings_wl,
+                        )
+                        res = asyncio.run(assistant_agent.run(user_prompt, deps=deps))
+                        reply_text = str(res.output)
+                    except Exception:
+                        top_crit = [
+                            a for a in alerts if str(a.get("severity") or "").upper() in ("HIGH", "CRITICAL")
+                        ][:5]
+                        lines = [
+                            f"Resumen actual en `{db_path}`: **{kpis['total_alerts']}** alertas totales, "
+                            f"**{kpis['high_critical']}** de severidad Alta/Crítica y "
+                            f"**{kpis['pending_actions']}** acciones pendientes.",
+                            "",
+                        ]
+                        for a in top_crit:
+                            lines.append(
+                                f"- **Alerta #{a['id']}** (`{a.get('src_ip')}`) · {a.get('severity')} · {a.get('mitre_technique')}"
+                            )
+                        if not top_crit:
+                            lines.append("- No hay incidencias de severidad Alta o Crítica activas.")
+                        reply_text = "\n".join(lines)
+
+                    st.markdown(reply_text)
+                    st.session_state["chat_history"].append({"role": "assistant", "content": reply_text})
+
+        st.divider()
+        with st.expander("Registro de auditoría (ENS)", expanded=False):
+            logs = fetch_audit_logs(db_path, limit=120)
+            if logs:
+                st.dataframe(pd.DataFrame(logs), use_container_width=True, hide_index=True)
+            else:
+                st.info("Sin eventos registrados en audit_log.")
 
 
-def _is_running_in_streamlit() -> bool:
-    try:
-        from streamlit.runtime.scriptrunner import get_script_run_ctx
-
-        return get_script_run_ctx() is not None
-    except Exception:
-        return False
-
-
-if __name__ == "__main__" or _is_running_in_streamlit():
+if __name__ == "__main__":
     main()

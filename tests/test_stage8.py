@@ -1,4 +1,4 @@
-﻿"""Tests E2E de la Etapa 8: Consola Táctica Multi-Cliente y Flujo Completo MSSP/ENS."""
+"""Tests E2E de la Etapa 8: Consola Táctica Multi-Cliente y Flujo Completo MSSP/ENS."""
 
 from __future__ import annotations
 

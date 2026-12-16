@@ -2,6 +2,11 @@
 
 from __future__ import annotations
 
+from src.agents.mitigation_architect import (
+    format_playbook_for_soar as _fmt_pb,
+    generate_adaptive_defense_playbook as _gen_pb,
+)
+
 import ipaddress
 import json
 from datetime import datetime, timezone
@@ -65,9 +70,9 @@ def _is_protected_target(ip: str, deps: SOCDependencies) -> tuple[bool, str]:
 def _build_command_preview(action_type: str, target_ip: str) -> str:
     """Genera la vista previa del comando ufw sin ejecutar nada en el sistema."""
     if action_type == "BLOCK_IP":
-        return f"sudo ufw deny from {target_ip} to any"
+        return _fmt_pb(_gen_pb(src_ip=target_ip, use_llm=False))[0]
     if action_type == "RATE_LIMIT":
-        return f"sudo ufw limit from {target_ip} to any"
+        return _fmt_pb(_gen_pb(src_ip=target_ip, use_llm=False))[0]
     return f"# MONITOR_ONLY: observar tráfico de {target_ip} sin modificar firewall"
 
 

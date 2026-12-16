@@ -1,4 +1,4 @@
-﻿"""Tests Integrales v2.0 (Etapa 11): SOAR Escalation, Notifier, Live Sensor, ENS Report y Demo Chain."""
+"""Tests Integrales v2.0 (Etapa 11): SOAR Escalation, Notifier, Live Sensor, ENS Report y Demo Chain."""
 
 from __future__ import annotations
 
