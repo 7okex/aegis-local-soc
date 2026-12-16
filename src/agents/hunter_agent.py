@@ -405,6 +405,9 @@ def _adaptive_insert(conn: _sqlite3.Connection, table: str, values: dict[str, _A
     return int(cur.lastrowid or 0)
 
 
+from src.agents.mitigation_architect import format_playbook_for_soar as _fmt_pb, generate_adaptive_defense_playbook as _gen_pb
+
+
 def escalate_hunt_finding_to_soar(
     conn: _sqlite3.Connection,
     finding: dict[_Any, _Any],
@@ -449,10 +452,18 @@ def escalate_hunt_finding_to_soar(
     if suspect_ip in whitelist:
         return {"alert_id": alert_id, "soar_proposed": False, "reason": "whitelisted_critical_asset"}
 
-    cmd_preview = (
-        f'netsh advfirewall firewall add rule name="AEGIS_HUNT_{suspect_ip}" '
-        f'dir=in action=block remoteip={suspect_ip}'
+    _pb = _gen_pb(
+        src_ip=suspect_ip,
+        mitre_technique=mitre,
+        features={
+            "hunt_type": finding.get("hunt_type"),
+            "beacon_count": finding.get("beacon_count", 0),
+            "avg_dns_entropy": finding.get("avg_dns_entropy", 0.0),
+        },
+        use_llm=False,
     )
+    cmd_preview, _arch_rat = _fmt_pb(_pb)
+    summary = f"{summary} || {_arch_rat}"
     action_id = _adaptive_insert(
         conn,
         "proposed_actions",

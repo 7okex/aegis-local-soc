@@ -1,4 +1,4 @@
-﻿"""Tests Fase 2 (Etapa 10): Threat Hunting Proactivo (C2 Beaconing y DNS Tunneling)."""
+"""Tests Fase 2 (Etapa 10): Threat Hunting Proactivo (C2 Beaconing y DNS Tunneling)."""
 
 from __future__ import annotations
 

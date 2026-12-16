@@ -1,6 +1,11 @@
-﻿"""Worker autónomo Tier-1/Tier-2 para triaje continuo de alertas NEW."""
+"""Worker autónomo Tier-1/Tier-2 para triaje continuo de alertas NEW."""
 
 from __future__ import annotations
+
+from src.agents.mitigation_architect import (
+    format_playbook_for_soar as _fmt_pb,
+    generate_adaptive_defense_playbook as _gen_pb,
+)
 
 import argparse
 import asyncio
@@ -152,11 +157,19 @@ async def process_pending_alerts(
                 conn.close()
 
             if existing == 0:
-                cmd = (
-                    f"sudo ufw deny from {src_ip} to any"
-                    if action_type == "BLOCK_IP"
-                    else f"sudo ufw limit from {src_ip} to any"
+                try:
+                    _feats_dict = json.loads(alert.get("features_json") or "{}")
+                except Exception:
+                    _feats_dict = {}
+                _pb = _gen_pb(
+                    src_ip=src_ip,
+                    mitre_technique=mitre,
+                    features=_feats_dict,
+                    db_path=deps.db_path,
+                    use_llm=should_use_llm,
                 )
+                cmd, _arch_rationale = _fmt_pb(_pb)
+                rationale = f"{rationale} || {_arch_rationale}" 
                 proposal = ActionProposal(
                     alert_id=alert_id,
                     created_at=datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),

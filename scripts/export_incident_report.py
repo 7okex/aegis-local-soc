@@ -1,4 +1,4 @@
-﻿"""Generador de Informes Ejecutivos de Auditoría SOC (Markdown y PDF) alineados con ENS y RGPD."""
+"""Generador de Informes Ejecutivos de Auditoría SOC (Markdown y PDF) alineados con ENS y RGPD."""
 
 from __future__ import annotations
 

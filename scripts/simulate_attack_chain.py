@@ -1,4 +1,4 @@
-﻿"""Simulador Controlado de Cadena de Ataque Multi-Etapa para Demo y Validación E2E."""
+"""Simulador Controlado de Cadena de Ataque Multi-Etapa para Demo y Validación E2E."""
 
 from __future__ import annotations
 

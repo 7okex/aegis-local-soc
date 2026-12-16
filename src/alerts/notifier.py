@@ -1,4 +1,4 @@
-﻿"""Notificador Push SOAR (Discord / Telegram) con control de cooldown en SQLite."""
+"""Notificador Push SOAR (Discord / Telegram) con control de cooldown en SQLite."""
 
 from __future__ import annotations
 

@@ -1,4 +1,4 @@
-﻿"""Motor de reglas deterministas mapeadas a MITRE ATT&CK para detección híbrida."""
+"""Motor de reglas deterministas mapeadas a MITRE ATT&CK para detección híbrida."""
 
 from __future__ import annotations
 
