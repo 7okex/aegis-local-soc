@@ -10,6 +10,8 @@ import json
 from pathlib import Path
 import secrets
 import sqlite3
+from src.agents.hunter_agent import run_proactive_hunt
+from src.cti.enricher import enrich_ip, sync_osint_feeds
 from typing import Any
 import urllib.request
 
@@ -395,6 +397,7 @@ def run_stage2_triage(db_path: str, use_llm: bool) -> int:
     alerts = [a for a in load_alerts(db_path) if a.get("status") == "NEW"]
     if not alerts:
         log_telemetry("STAGE_2_AGENTS // No hay alertas pendientes en estado NEW.")
+        enrich_triaged_alerts_with_cti(db_path)
         return 0
 
     triage_agent = None
@@ -909,6 +912,36 @@ def render_auth_gate() -> dict[str, str] | None:
 # ---------------------------------------------------------------------------
 # 6B. FUNCIONES EXPORTADAS PARA TESTS Y L?GICA SOAR HITL
 # ---------------------------------------------------------------------------
+
+def enrich_triaged_alerts_with_cti(db_path: str) -> int:
+    """Enriquece alertas con reputaci?n CTI local/externa y eleva severidad si hay coincidencia."""
+    hits = 0
+    with sqlite3.connect(db_path) as conn:
+        conn.row_factory = sqlite3.Row
+        rows = conn.execute(
+            "SELECT id, src_ip, severity, agent_summary FROM alerts WHERE status IN ('NEW', 'TRIAGED')"
+        ).fetchall()
+        for r in rows:
+            summary_txt = str(r["agent_summary"] or "")
+            if "[CTI HIT:" in summary_txt:
+                continue
+            cti = enrich_ip(str(r["src_ip"]), db_path=db_path, allow_external_lookup=True)
+            if cti.get("malicious"):
+                tag = f"[CTI HIT: {cti['source']} | Score {cti['confidence_score']}/100]"
+                new_summary = f"{tag} {summary_txt}".strip()
+                conn.execute(
+                    "UPDATE alerts SET severity = 'CRITICAL', agent_summary = ? WHERE id = ?",
+                    (new_summary, int(r["id"])),
+                )
+                conn.execute(
+                    "UPDATE proposed_actions SET rationale = ? || ' ' || rationale WHERE alert_id = ? AND rationale NOT LIKE '[CTI HIT:%'",
+                    (tag, int(r["id"])),
+                )
+                hits += 1
+        conn.commit()
+    return hits
+
+
 def compute_soc_kpis(
     alerts_or_db: list[dict[str, Any]] | str | Path | None = None,
     actions: list[dict[str, Any]] | None = None,
@@ -1056,6 +1089,28 @@ def main() -> None:
     is_senior = "Senior" in user.get("role", "")
 
     with st.sidebar:
+
+        try:
+            with sqlite3.connect(db_path) as _hconn:
+                _hconn.row_factory = sqlite3.Row
+                _has_hunt = _hconn.execute(
+                    "SELECT name FROM sqlite_master WHERE type='table' AND name='hunt_findings'"
+                ).fetchone()
+                if _has_hunt:
+                    _hrows = [
+                        dict(r)
+                        for r in _hconn.execute(
+                            "SELECT id, created_at, hunt_type, suspect_ip, target_ip, beacon_count, "
+                            "mean_interval_sec, cv_jitter, mitre_technique, confidence "
+                            "FROM hunt_findings ORDER BY id DESC LIMIT 20"
+                        ).fetchall()
+                    ]
+                    if _hrows:
+                        with st.expander(f"🎯 Hallazgos de Threat Hunting Proactivo ({len(_hrows)})", expanded=True):
+                            st.dataframe(_hrows, use_container_width=True, hide_index=True)
+        except Exception:
+            pass
+
         st.markdown("### ◈ AEGIS LOCAL SOC")
         st.markdown(f"**{user.get('full_name', 'Analista')}**")
         st.caption(user.get("role", ""))
@@ -1107,6 +1162,13 @@ def main() -> None:
             if st.button("[02] Ejecutar Triaje Tier-1", use_container_width=True):
                 n_triaged = run_stage2_triage(db_path, use_llm=ollama_ok)
                 st.toast(f"Etapa 2 Triaje completada: {n_triaged} alertas clasificadas.")
+            if st.button("🌐 Sincronizar Feeds CTI", use_container_width=True):
+                cti_stats = sync_osint_feeds(db_path=db_path)
+                cti_hits = enrich_triaged_alerts_with_cti(db_path)
+                st.toast(f"CTI actualizado: {cti_stats.get('total_synced', 0)} IOCs | {cti_hits} alertas elevadas.")
+            if st.button("🎯 Lanzar Threat Hunt", use_container_width=True):
+                hunt_res = run_proactive_hunt(db_path=db_path)
+                st.toast(f"Threat Hunt: {hunt_res.get('findings_count', 0)} hallazgos | {hunt_res.get('soar_escalations', 0)} propuestas SOAR.")
                 st.rerun()
         with b3:
             if st.button("[03] Simular Kill Chain (4 Fases)", use_container_width=True, disabled=not is_senior):

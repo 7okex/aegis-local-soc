@@ -1,0 +1,43 @@
+﻿services:
+  aegis-soc-console:
+    build: .
+    container_name: aegis-soc-console
+    ports:
+      - "8501:8501"
+    environment:
+      - SOC_LLM_PROVIDER=${SOC_LLM_PROVIDER:-ollama}
+      - OLLAMA_BASE_URL=${OLLAMA_BASE_URL:-http://host.docker.internal:11434/v1}
+      - ABUSEIPDB_API_KEY=${ABUSEIPDB_API_KEY:-}
+      - SOC_WEBHOOK_URL=${SOC_WEBHOOK_URL:-}
+    volumes:
+      - ./data:/app/data
+      - ./config:/app/config
+      - ./reports:/app/reports
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    restart: unless-stopped
+
+  aegis-soc-worker:
+    build: .
+    container_name: aegis-soc-worker
+    command: >
+      python -c "import time; from src.agents.hunter_agent import run_proactive_hunt;
+      from src.ui.app import run_stage2_triage, enrich_triaged_alerts_with_cti;
+      print('[WORKER] Aegis Autonomous Loop iniciado');
+      while True:
+          run_stage2_triage('data/soc.db', use_llm=False);
+          enrich_triaged_alerts_with_cti('data/soc.db');
+          run_proactive_hunt('data/soc.db');
+          time.sleep(30)"
+    environment:
+      - SOC_LLM_PROVIDER=${SOC_LLM_PROVIDER:-ollama}
+      - OLLAMA_BASE_URL=${OLLAMA_BASE_URL:-http://host.docker.internal:11434/v1}
+      - SOC_WEBHOOK_URL=${SOC_WEBHOOK_URL:-}
+    volumes:
+      - ./data:/app/data
+      - ./config:/app/config
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    depends_on:
+      - aegis-soc-console
+    restart: unless-stopped
