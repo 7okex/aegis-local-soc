@@ -110,6 +110,42 @@ def detect_pcap(
     return alerts
 
 
+
+
+def detect_anomalies_in_pcap(
+    pcap_path: str | Path,
+    model_path: str | Path | None = None,
+    db_path: str | None = None,
+    config_path: str | Path = DEFAULT_CONFIG_PATH,
+    persist: bool = True,
+) -> dict[str, object]:
+    """Analiza un PCAP y devuelve el diccionario que consume src/ui/app.py."""
+    import joblib
+
+    detector = AnomalyDetector(config_path=config_path)
+    if model_path is not None:
+        m_path = Path(model_path)
+        s_path = m_path.with_name("scaler.joblib")
+        if m_path.is_file() and s_path.is_file():
+            detector.model_path = m_path
+            detector.scaler_path = s_path
+            detector.model = joblib.load(m_path)
+            detector.scaler = joblib.load(s_path)
+    if db_path:
+        detector.db_path = str(db_path)
+
+    scored, alerts = detector.analyze_pcap(pcap_path=pcap_path, persist=persist)
+    total_packets = sum(int(w.packet_count) for w, _ in scored)
+    return {
+        "packets_processed": total_packets,
+        "total_packets": total_packets,
+        "windows_analyzed": len(scored),
+        "alerts_created": len(alerts),
+        "alerts": alerts,
+        "scored": scored,
+    }
+
+
 def _parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(
         description="Evalúa un archivo PCAP con detector híbrido ML + MITRE y guarda alertas en SQLite."
