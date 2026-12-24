@@ -1,0 +1,62 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+          cache: "pip"
+          cache-dependency-path: "pyproject.toml"
+
+      - name: Install tshark
+        run: |
+          sudo apt-get update
+          sudo DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends tshark
+
+      - name: Check for UTF-8 BOM
+        run: |
+          python - <<'CHECK'
+          from pathlib import Path
+          import sys
+
+          skip = {".git", ".venv", "__pycache__", ".pytest_cache"}
+          boms = [
+              str(p)
+              for p in sorted(Path(".").rglob("*"))
+              if p.is_file()
+              and not any(part in skip for part in p.parts)
+              and p.suffix in {".py", ".toml", ".yml", ".yaml", ".md"}
+              and p.read_bytes().startswith(b"\xef\xbb\xbf")
+          ]
+          if boms:
+              print(f"Archivos con BOM detectados: {boms}")
+              sys.exit(1)
+          print("[OK] Sin BOMs UTF-8")
+          CHECK
+
+      - name: Install dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install -e ".[dev]"
+
+      - name: Byte-compile check
+        run: python -m compileall -q src scripts tests
+
+      - name: Bootstrap local artifacts
+        run: python -m scripts.bootstrap
+
+      - name: Run pytest
+        run: python -m pytest -v

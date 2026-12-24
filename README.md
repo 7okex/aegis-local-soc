@@ -1,4 +1,4 @@
-﻿<div align="center">
+<div align="center">
 
 # 🛡️ Aegis Local SOC
 
@@ -114,6 +114,19 @@ Cuando abres la interfaz web o ejecutas los scripts, ocurren estos 4 procesos en
 ### 1. Requisitos previos
 - **Python 3.12+** con entorno virtual activo (`.venv`).
 - **Opcional:** `tshark` (Wireshark CLI) en el `PATH` para captura de paquetes en vivo y **Ollama** en `localhost:11434` con el modelo `qwen2.5:7b` (`ollama pull qwen2.5:7b`). Si Ollama no está activo, el triaje usa automáticamente su respaldo determinista.
+
+### 1.1. Bootstrap desde clon limpio (PCAP demo, modelo ML y SQLite)
+
+Tras clonar el repositorio e instalar dependencias (`uv pip install -e ".[dev]"` o `pip install -e ".[dev]"`), genera los artefactos locales obligatorios (ignorados por `.gitignore`) en un solo comando idempotente:
+
+```bash
+python -m scripts.bootstrap
+```
+
+Por debajo ejecuta, solo si faltan (usa `--force` para regenerar):
+- `python -m scripts.generate_demo_pcap` -> `data/sample_pcaps/demo_mixed.pcap`
+- `python -m src.ml.trainer` -> `data/models/isolation_forest.joblib` y `scaler.joblib`
+- `src.db.database.init_db(...)` -> inicializa `data/soc.db`
 
 ### 2. Ejecutar la suite de validación (25 tests)
 ```powershell
