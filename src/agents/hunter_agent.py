@@ -269,28 +269,10 @@ from typing import Any as _Any
 
 
 def ensure_hunt_schema(db_path: str = "data/soc.db") -> None:
-    """Crea la tabla de hallazgos de Threat Hunting en SQLite."""
-    _Path(db_path).parent.mkdir(parents=True, exist_ok=True)
-    with _sqlite3.connect(db_path) as conn:
-        conn.execute("PRAGMA journal_mode=WAL;")
-        conn.execute(
-            """
-            CREATE TABLE IF NOT EXISTS hunt_findings (
-                id INTEGER PRIMARY KEY AUTOINCREMENT,
-                created_at TEXT NOT NULL,
-                hunt_type TEXT NOT NULL,
-                suspect_ip TEXT NOT NULL,
-                target_ip TEXT NOT NULL,
-                beacon_count INTEGER NOT NULL DEFAULT 0,
-                mean_interval_sec REAL NOT NULL DEFAULT 0.0,
-                cv_jitter REAL NOT NULL DEFAULT 1.0,
-                mitre_technique TEXT NOT NULL,
-                confidence TEXT NOT NULL DEFAULT 'HIGH',
-                hypothesis_summary TEXT NOT NULL
-            );
-            """
-        )
-        conn.commit()
+    """Delega en el esquema centralizado SQLite (`src.db.database.ensure_schema`)."""
+    from src.db.database import ensure_schema
+
+    ensure_schema(db_path)
 
 
 def _parse_iso_ts(ts_str: str) -> float | None:

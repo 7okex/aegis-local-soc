@@ -508,7 +508,7 @@ def process_packet_batch(
     anomaly_threshold: float = -0.05,
 ) -> dict[str, _Any]:
     """Procesa un lote de paquetes de 10s, detecta anomalías, enriquece CTI y persiste en SQLite."""
-    from src.ui.app import ensure_schema
+    from src.db.database import ensure_schema
 
     ensure_schema(db_path)
     now_iso = _dt.now(_tz.utc).strftime("%Y-%m-%dT%H:%M:%SZ")

@@ -36,24 +36,10 @@ def is_public_routable_ip(ip_str: str) -> bool:
 
 
 def ensure_cti_schema(db_path: str = "data/soc.db") -> None:
-    """Crea la tabla de indicadores CTI en SQLite si no existe."""
-    Path(db_path).parent.mkdir(parents=True, exist_ok=True)
-    with sqlite3.connect(db_path) as conn:
-        conn.execute("PRAGMA journal_mode=WAL;")
-        conn.execute(
-            """
-            CREATE TABLE IF NOT EXISTS cti_indicators (
-                indicator TEXT PRIMARY KEY,
-                indicator_type TEXT NOT NULL DEFAULT 'ip',
-                source TEXT NOT NULL,
-                confidence_score INTEGER NOT NULL DEFAULT 50,
-                tags TEXT NOT NULL DEFAULT '',
-                raw_json TEXT NOT NULL DEFAULT '{}',
-                updated_at TEXT NOT NULL
-            );
-            """
-        )
-        conn.commit()
+    """Delega en el esquema centralizado SQLite (`src.db.database.ensure_schema`)."""
+    from src.db.database import ensure_schema
+
+    ensure_schema(db_path)
 
 
 def upsert_cti_indicator(

@@ -14,20 +14,10 @@ import urllib.request
 
 
 def ensure_notifier_schema(db_path: str = "data/soc.db") -> None:
-    Path(db_path).parent.mkdir(parents=True, exist_ok=True)
-    with sqlite3.connect(db_path) as conn:
-        conn.execute("PRAGMA journal_mode=WAL;")
-        conn.execute(
-            """
-            CREATE TABLE IF NOT EXISTS notification_log (
-                dedup_key TEXT PRIMARY KEY,
-                severity TEXT NOT NULL,
-                channel TEXT NOT NULL,
-                sent_at TEXT NOT NULL
-            );
-            """
-        )
-        conn.commit()
+    """Delega en el esquema centralizado SQLite (`src.db.database.ensure_schema`)."""
+    from src.db.database import ensure_schema
+
+    ensure_schema(db_path)
 
 
 def _is_in_cooldown(db_path: str, dedup_key: str, cooldown_sec: int) -> bool:

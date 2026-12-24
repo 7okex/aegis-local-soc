@@ -13,17 +13,17 @@ from src.db.models import ActionProposal, AlertRecord
 
 DEFAULT_DB_PATH = "data/soc.db"
 
-SCHEMA_SQL = """
-PRAGMA journal_mode=WAL;
-PRAGMA foreign_keys=ON;
-
+TABLES_SQL = """
 CREATE TABLE IF NOT EXISTS alerts (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
-    timestamp TEXT NOT NULL,
-    src_ip TEXT NOT NULL,
+    timestamp TEXT NOT NULL DEFAULT '',
+    created_at TEXT NOT NULL DEFAULT '',
+    window_start TEXT NOT NULL DEFAULT '',
+    window_end TEXT NOT NULL DEFAULT '',
+    src_ip TEXT NOT NULL DEFAULT '0.0.0.0',
     dst_ip_sample TEXT,
-    anomaly_score REAL NOT NULL,
-    features_json TEXT NOT NULL,
+    anomaly_score REAL NOT NULL DEFAULT 0.0,
+    features_json TEXT NOT NULL DEFAULT '{}',
     status TEXT NOT NULL DEFAULT 'NEW',
     severity TEXT,
     mitre_technique TEXT,
@@ -32,13 +32,17 @@ CREATE TABLE IF NOT EXISTS alerts (
 
 CREATE TABLE IF NOT EXISTS proposed_actions (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
-    alert_id INTEGER NOT NULL REFERENCES alerts(id),
-    created_at TEXT NOT NULL,
-    action_type TEXT NOT NULL,
-    target_ip TEXT NOT NULL,
-    command_preview TEXT NOT NULL,
-    rationale TEXT NOT NULL,
-    approval_status TEXT DEFAULT 'PENDING',
+    alert_id INTEGER REFERENCES alerts(id),
+    created_at TEXT NOT NULL DEFAULT '',
+    action_type TEXT NOT NULL DEFAULT 'BLOCK_IP',
+    target_ip TEXT NOT NULL DEFAULT '0.0.0.0',
+    command_preview TEXT NOT NULL DEFAULT '',
+    rationale TEXT NOT NULL DEFAULT '',
+    firewall_command TEXT NOT NULL DEFAULT '',
+    justification TEXT NOT NULL DEFAULT '',
+    approval_status TEXT NOT NULL DEFAULT 'PENDING',
+    reviewed_by TEXT,
+    reviewed_at TEXT,
     executed_at TEXT
 );
 
@@ -48,19 +52,182 @@ CREATE TABLE IF NOT EXISTS audit_log (
     actor TEXT NOT NULL,
     event_type TEXT NOT NULL,
     target_ip TEXT,
-    details TEXT NOT NULL
+    details TEXT NOT NULL DEFAULT ''
 );
 
+CREATE TABLE IF NOT EXISTS hunt_findings (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    created_at TEXT NOT NULL,
+    hunt_type TEXT NOT NULL,
+    suspect_ip TEXT NOT NULL,
+    target_ip TEXT NOT NULL,
+    beacon_count INTEGER NOT NULL DEFAULT 0,
+    mean_interval_sec REAL NOT NULL DEFAULT 0.0,
+    cv_jitter REAL NOT NULL DEFAULT 1.0,
+    mitre_technique TEXT NOT NULL,
+    confidence TEXT NOT NULL DEFAULT 'HIGH',
+    hypothesis_summary TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS notification_log (
+    dedup_key TEXT PRIMARY KEY,
+    severity TEXT NOT NULL,
+    channel TEXT NOT NULL,
+    sent_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS cti_indicators (
+    indicator TEXT PRIMARY KEY,
+    indicator_type TEXT NOT NULL DEFAULT 'ip',
+    source TEXT NOT NULL,
+    confidence_score INTEGER NOT NULL DEFAULT 50,
+    tags TEXT NOT NULL DEFAULT '',
+    raw_json TEXT NOT NULL DEFAULT '{}',
+    updated_at TEXT NOT NULL
+);
+"""
+
+TRIGGER_SQL = """
+CREATE TRIGGER IF NOT EXISTS trg_alerts_sync_timestamps
+AFTER INSERT ON alerts
+BEGIN
+    UPDATE alerts
+    SET timestamp = COALESCE(
+            NULLIF(NEW.timestamp, ''),
+            NULLIF(NEW.created_at, ''),
+            NULLIF(NEW.window_start, ''),
+            strftime('%Y-%m-%dT%H:%M:%SZ', 'now')
+        ),
+        created_at = COALESCE(
+            NULLIF(NEW.created_at, ''),
+            NULLIF(NEW.timestamp, ''),
+            NULLIF(NEW.window_start, ''),
+            strftime('%Y-%m-%dT%H:%M:%SZ', 'now')
+        )
+    WHERE id = NEW.id;
+END;
+"""
+
+INDEXES_SQL = """
 CREATE INDEX IF NOT EXISTS idx_alerts_status ON alerts(status);
 CREATE INDEX IF NOT EXISTS idx_alerts_src_ip ON alerts(src_ip);
+CREATE INDEX IF NOT EXISTS idx_alerts_created_at ON alerts(created_at);
 CREATE INDEX IF NOT EXISTS idx_proposed_actions_status ON proposed_actions(approval_status);
 CREATE INDEX IF NOT EXISTS idx_audit_log_timestamp ON audit_log(timestamp);
 CREATE INDEX IF NOT EXISTS idx_audit_log_event_type ON audit_log(event_type);
+CREATE INDEX IF NOT EXISTS idx_hunt_findings_created_at ON hunt_findings(created_at);
 """
+
+SCHEMA_SQL = "\n".join(("PRAGMA journal_mode=WAL;", "PRAGMA foreign_keys=ON;", TABLES_SQL, TRIGGER_SQL, INDEXES_SQL))
+
+_ALERT_MIGRATION_COLS: dict[str, str] = {
+    "timestamp": "TEXT NOT NULL DEFAULT ''",
+    "created_at": "TEXT NOT NULL DEFAULT ''",
+    "window_start": "TEXT NOT NULL DEFAULT ''",
+    "window_end": "TEXT NOT NULL DEFAULT ''",
+    "dst_ip_sample": "TEXT",
+    "anomaly_score": "REAL NOT NULL DEFAULT 0.0",
+    "features_json": "TEXT NOT NULL DEFAULT '{}'",
+    "status": "TEXT NOT NULL DEFAULT 'NEW'",
+    "severity": "TEXT",
+    "mitre_technique": "TEXT",
+    "agent_summary": "TEXT",
+}
+
+_ACTION_MIGRATION_COLS: dict[str, str] = {
+    "command_preview": "TEXT DEFAULT ''",
+    "rationale": "TEXT DEFAULT ''",
+    "firewall_command": "TEXT DEFAULT ''",
+    "justification": "TEXT DEFAULT ''",
+    "reviewed_by": "TEXT",
+    "reviewed_at": "TEXT",
+    "executed_at": "TEXT",
+}
+
+
+def _sync_missing_columns(conn: sqlite3.Connection, table: str, required: dict[str, str]) -> None:
+    existing = {row[1] for row in conn.execute(f"PRAGMA table_info({table})").fetchall()}
+    for col, col_def in required.items():
+        if col not in existing:
+            conn.execute(f"ALTER TABLE {table} ADD COLUMN {col} {col_def};")
+
+
+def _migrate_legacy_alerts_if_needed(conn: sqlite3.Connection) -> None:
+    """Reconstruye `alerts` si `timestamp` es NOT NULL sin default, preservando FKs."""
+    cols_info = conn.execute("PRAGMA table_info(alerts)").fetchall()
+    ts_col = next((c for c in cols_info if c[1] == "timestamp"), None)
+    if ts_col is None or not (int(ts_col[3]) == 1 and ts_col[4] is None):
+        return
+
+    existing_cols = {c[1] for c in cols_info}
+    has_created_at = "created_at" in existing_cols
+    has_win_start = "window_start" in existing_cols
+    has_win_end = "window_end" in existing_cols
+    created_expr = "COALESCE(NULLIF(created_at, ''), timestamp, '')" if has_created_at else "COALESCE(timestamp, '')"
+    win_start_expr = "COALESCE(window_start, '')" if has_win_start else "''"
+    win_end_expr = "COALESCE(window_end, '')" if has_win_end else "''"
+
+    # Deben ejecutarse fuera de transacción para que SQLite no reescriba FKs a _alerts_legacy.
+    conn.execute("PRAGMA foreign_keys=OFF;")
+    conn.execute("PRAGMA legacy_alter_table=ON;")
+    conn.execute("BEGIN;")
+    try:
+        conn.execute("ALTER TABLE alerts RENAME TO _alerts_legacy;")
+        conn.execute(
+            """
+            CREATE TABLE alerts (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                timestamp TEXT NOT NULL DEFAULT '',
+                created_at TEXT NOT NULL DEFAULT '',
+                window_start TEXT NOT NULL DEFAULT '',
+                window_end TEXT NOT NULL DEFAULT '',
+                src_ip TEXT NOT NULL DEFAULT '0.0.0.0',
+                dst_ip_sample TEXT,
+                anomaly_score REAL NOT NULL DEFAULT 0.0,
+                features_json TEXT NOT NULL DEFAULT '{}',
+                status TEXT NOT NULL DEFAULT 'NEW',
+                severity TEXT,
+                mitre_technique TEXT,
+                agent_summary TEXT
+            );
+            """
+        )
+        conn.execute(
+            f"""
+            INSERT INTO alerts (
+                id, timestamp, created_at, window_start, window_end,
+                src_ip, dst_ip_sample, anomaly_score, features_json,
+                status, severity, mitre_technique, agent_summary
+            )
+            SELECT
+                id,
+                COALESCE(timestamp, ''),
+                {created_expr},
+                {win_start_expr},
+                {win_end_expr},
+                COALESCE(src_ip, '0.0.0.0'),
+                dst_ip_sample,
+                COALESCE(anomaly_score, 0.0),
+                COALESCE(features_json, '{{}}'),
+                COALESCE(status, 'NEW'),
+                severity,
+                mitre_technique,
+                agent_summary
+            FROM _alerts_legacy;
+            """
+        )
+        conn.execute("DROP TABLE _alerts_legacy;")
+        conn.execute("COMMIT;")
+    except Exception:
+        conn.execute("ROLLBACK;")
+        raise
+    finally:
+        conn.execute("PRAGMA legacy_alter_table=OFF;")
+        conn.execute("PRAGMA foreign_keys=ON;")
 
 
 @contextmanager
-def get_connection(db_path: str = DEFAULT_DB_PATH) -> Iterator[sqlite3.Connection]:
+def get_connection(db_path: str | Path = DEFAULT_DB_PATH) -> Iterator[sqlite3.Connection]:
     """Abre una conexión SQLite segura en modo WAL con commit/rollback automático."""
     path = Path(db_path)
     path.parent.mkdir(parents=True, exist_ok=True)
@@ -81,13 +248,57 @@ def get_connection(db_path: str = DEFAULT_DB_PATH) -> Iterator[sqlite3.Connectio
         conn.close()
 
 
-def init_db(db_path: str = DEFAULT_DB_PATH) -> str:
-    """Crea las tablas e índices requeridos y verifica el modo WAL. Devuelve el journal_mode."""
-    with get_connection(db_path) as conn:
-        conn.executescript(SCHEMA_SQL)
+def init_db(db_path: str | Path = DEFAULT_DB_PATH) -> str:
+    """Crea y migra de forma idempotente todas las tablas, triggers e índices en modo WAL."""
+    path = Path(db_path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+
+    conn = sqlite3.connect(str(path), timeout=10.0, isolation_level=None)
+    try:
+        conn.execute("PRAGMA journal_mode=WAL;")
+        conn.execute("PRAGMA busy_timeout=5000;")
+        conn.execute("PRAGMA synchronous=NORMAL;")
+
+        # 1) Crear tablas base si no existen
+        for stmt in TABLES_SQL.split(";"):
+            clean = stmt.strip()
+            if clean:
+                conn.execute(clean + ";")
+
+        # 2) Migración segura de `alerts` legacy (con PRAGMAs fuera de transacción)
+        _migrate_legacy_alerts_if_needed(conn)
+
+        # 3) Completar columnas faltantes, sincronizar timestamps y crear trigger/índices
+        conn.execute("BEGIN;")
+        try:
+            _sync_missing_columns(conn, "alerts", _ALERT_MIGRATION_COLS)
+            _sync_missing_columns(conn, "proposed_actions", _ACTION_MIGRATION_COLS)
+            conn.execute(
+                "UPDATE alerts SET created_at = timestamp WHERE (created_at IS NULL OR created_at = '') AND timestamp != '';"
+            )
+            conn.execute(
+                "UPDATE alerts SET timestamp = created_at WHERE (timestamp IS NULL OR timestamp = '') AND created_at != '';"
+            )
+            conn.execute(TRIGGER_SQL.strip())
+            for stmt in INDEXES_SQL.split(";"):
+                clean = stmt.strip()
+                if clean:
+                    conn.execute(clean + ";")
+            conn.execute("COMMIT;")
+        except Exception:
+            conn.execute("ROLLBACK;")
+            raise
+
+        conn.execute("PRAGMA foreign_keys=ON;")
         row = conn.execute("PRAGMA journal_mode;").fetchone()
-        journal_mode = str(row[0]).lower() if row else "unknown"
-    return journal_mode
+        return str(row[0]).lower() if row else "unknown"
+    finally:
+        conn.close()
+
+
+def ensure_schema(db_path: str | Path = DEFAULT_DB_PATH) -> None:
+    """Alias canónico e idempotente de inicialización/migración SQLite."""
+    init_db(db_path)
 
 
 def insert_alert(alert: AlertRecord, db_path: str = DEFAULT_DB_PATH) -> int:
