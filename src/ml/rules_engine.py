@@ -79,7 +79,13 @@ def evaluate_rules(flow: FlowWindow) -> list[RuleMatch]:
         )
 
     # RULE-004: Exfiltración de datos por volumen saliente elevado (T1048)
-    if flow.byte_count >= 500_000 and flow.avg_packet_size >= 900.0:
+    if (
+        flow.byte_count >= 500_000
+        and flow.avg_packet_size >= 900.0
+        and flow.unique_dst_ips <= 2
+        and flow.unique_dst_ports <= 2
+        and flow.dns_query_count == 0
+    ):
         matches.append(
             RuleMatch(
                 rule_id="RULE-004",
@@ -94,7 +100,14 @@ def evaluate_rules(flow: FlowWindow) -> list[RuleMatch]:
         )
 
     # RULE-005: Inundación de paquetes / Denegación de Servicio (T1498)
-    if flow.packet_count >= 300 and flow.avg_packet_size < 900.0:
+    is_download_ack_stream = (
+        flow.syn_ack_ratio == 0.0
+        and flow.avg_packet_size <= 80.0
+        and flow.unique_dst_ports <= 2
+        and flow.dns_query_count == 0
+        and flow.packet_count < 1500
+    )
+    if flow.packet_count >= 300 and flow.avg_packet_size < 900.0 and not is_download_ack_stream:
         matches.append(
             RuleMatch(
                 rule_id="RULE-005",

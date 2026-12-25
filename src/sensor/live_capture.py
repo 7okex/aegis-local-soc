@@ -15,6 +15,7 @@ from src.db.models import AlertRecord
 from src.ml.detector import AnomalyDetector
 from src.ml.trainer import DEFAULT_CONFIG_PATH, TrainingResult, load_settings, train_isolation_forest
 from src.sensor.feature_extractor import extract_flow_windows, is_noise_packet
+from src.sensor.feature_extractor import is_inbound_service_reply
 from src.sensor.pcap_reader import PacketRecord
 
 _TSHARK_FIELDS: tuple[str, ...] = (
@@ -30,6 +31,8 @@ _TSHARK_FIELDS: tuple[str, ...] = (
     "tcp.flags.ack",
     "dns.flags.response",
     "dns.qry.name",
+    "tcp.srcport",
+    "udp.srcport",
 )
 _TRUTHY_FLAGS = frozenset({"1", "true", "yes"})
 
@@ -103,6 +106,8 @@ def parse_tshark_line(line: str) -> PacketRecord | None:
         raw_ack,
         raw_dns_resp,
         raw_dns_qname,
+        raw_tcp_sport,
+        raw_udp_sport,
     ) = parts[: len(_TSHARK_FIELDS)]
 
     src_ip = ip4_src.strip() or ip6_src.strip()
@@ -119,6 +124,10 @@ def parse_tshark_line(line: str) -> PacketRecord | None:
     tcp_dport = _parse_optional_int(raw_tcp_dport)
     udp_dport = _parse_optional_int(raw_udp_dport)
     dst_port = tcp_dport if tcp_dport is not None else udp_dport
+
+    tcp_sport = _parse_optional_int(raw_tcp_sport)
+    udp_sport = _parse_optional_int(raw_udp_sport)
+    src_port = tcp_sport if tcp_sport is not None else udp_sport
 
     is_tcp_syn = _is_flag_set(raw_syn)
     is_tcp_ack = _is_flag_set(raw_ack)
@@ -139,6 +148,7 @@ def parse_tshark_line(line: str) -> PacketRecord | None:
         is_tcp_ack=is_tcp_ack,
         is_dns_query=is_dns_query,
         dns_qname=dns_qname,
+        src_port=src_port,
     )
 
 
@@ -226,7 +236,7 @@ def run_live_capture(
         assert proc.stdout is not None
         for line in proc.stdout:
             record = parse_tshark_line(line)
-            if record is None or is_noise_packet(record, local_subnet=local_subnet):
+            if record is None or is_noise_packet(record, local_subnet=local_subnet) or is_inbound_service_reply(record, local_subnet=local_subnet):
                 continue
 
             bucket_ts = float(math.floor(record.timestamp / window_seconds) * window_seconds)
@@ -317,7 +327,7 @@ def record_baseline(
         assert proc.stdout is not None
         for line in proc.stdout:
             record = parse_tshark_line(line)
-            if record is None or is_noise_packet(record, local_subnet=local_subnet):
+            if record is None or is_noise_packet(record, local_subnet=local_subnet) or is_inbound_service_reply(record, local_subnet=local_subnet):
                 continue
             captured_packets.append(record)
         proc.wait()
@@ -439,6 +449,35 @@ def aggregate_packets_to_windows(
             continue
         if dst and _is_noise_ip(dst, local_subnet=local_subnet):
             continue
+        raw_sp = pkt.get("src_port")
+        raw_dp = pkt.get("dst_port")
+        if local_subnet and dst and raw_sp not in (None, "") and raw_dp not in (None, ""):
+            try:
+                sp_val, dp_val = int(raw_sp), int(raw_dp)
+            except (TypeError, ValueError):
+                sp_val = dp_val = -1
+            if sp_val >= 0 and dp_val >= 0:
+                flags_u = str(pkt.get("tcp_flags", "")).upper()
+                is_syn_f = flags_u in {"SYN", "SYN-ACK", "SYN,ACK", "0X0002", "2", "0X0012", "18"} or (
+                    bool(flags_u) and set(flags_u) <= set("FSRPAUEC") and "S" in flags_u
+                )
+                is_ack_f = "A" in flags_u or flags_u in {"0X0010", "16", "0X0012", "18"}
+                is_dns_f = bool(pkt.get("dns_qry")) or (
+                    dp_val == 53 and not bool(pkt.get("is_dns_response"))
+                )
+                probe = PacketRecord(
+                    timestamp=0.0,
+                    src_ip=src,
+                    dst_ip=dst,
+                    length=0,
+                    dst_port=dp_val,
+                    is_tcp_syn=is_syn_f,
+                    is_tcp_ack=is_ack_f,
+                    is_dns_query=is_dns_f,
+                    src_port=sp_val,
+                )
+                if is_inbound_service_reply(probe, local_subnet=local_subnet):
+                    continue
         grouped[src].append(pkt)
 
     windows: list[_FlowWindow] = []

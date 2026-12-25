@@ -22,6 +22,7 @@ class PacketRecord:
     is_tcp_ack: bool = False
     is_dns_query: bool = False
     dns_qname: Optional[str] = None
+    src_port: Optional[int] = None
 
 
 def _extract_dns_qname(packet: object) -> Optional[str]:
@@ -56,18 +57,21 @@ def packet_to_record(packet: object) -> Optional[PacketRecord]:
     else:
         return None
 
+    src_port: Optional[int] = None
     dst_port: Optional[int] = None
     is_tcp_syn = False
     is_tcp_ack = False
 
     if packet.haslayer(TCP):  # type: ignore[attr-defined]
         tcp_layer = packet[TCP]  # type: ignore[index]
+        src_port = int(tcp_layer.sport)
         dst_port = int(tcp_layer.dport)
         flags_val = int(tcp_layer.flags)
         is_tcp_syn = bool(flags_val & 0x02)
         is_tcp_ack = bool(flags_val & 0x10)
     elif packet.haslayer(UDP):  # type: ignore[attr-defined]
         udp_layer = packet[UDP]  # type: ignore[index]
+        src_port = int(udp_layer.sport)
         dst_port = int(udp_layer.dport)
 
     dns_qname = _extract_dns_qname(packet)
@@ -83,6 +87,7 @@ def packet_to_record(packet: object) -> Optional[PacketRecord]:
         is_tcp_ack=is_tcp_ack,
         is_dns_query=is_dns_query,
         dns_qname=dns_qname,
+        src_port=src_port,
     )
 
 

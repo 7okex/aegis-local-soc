@@ -55,6 +55,41 @@ def is_noise_ip(ip: str, local_subnet: str | None = None) -> bool:
     return False
 
 
+SERVICE_REPLY_PORTS: frozenset[int] = frozenset({53, 80, 123, 443, 853})
+
+
+def _is_in_network(
+    ip: str,
+    net: ipaddress.IPv4Network | ipaddress.IPv6Network | None,
+) -> bool:
+    if net is None:
+        return False
+    clean_ip = ip.strip().split("%", 1)[0]
+    try:
+        addr = ipaddress.ip_address(clean_ip)
+    except ValueError:
+        return False
+    return addr.version == net.version and addr in net
+
+
+def is_inbound_service_reply(pkt: PacketRecord, local_subnet: str | None = None) -> bool:
+    """Devuelve True si el paquete es una respuesta estándar de servidor externo hacia cliente LAN."""
+    net = _parse_network(local_subnet)
+    if net is None:
+        return False
+    src_port = getattr(pkt, "src_port", None)
+    dst_port = getattr(pkt, "dst_port", None)
+    if src_port not in SERVICE_REPLY_PORTS or dst_port is None or dst_port < 1024:
+        return False
+    # Nunca descartar intentos entrantes de conexión nueva (SYN puro sin ACK)
+    if getattr(pkt, "is_tcp_syn", False) and not getattr(pkt, "is_tcp_ack", False):
+        return False
+    # Nunca descartar consultas DNS entrantes hacia la LAN
+    if getattr(pkt, "is_dns_query", False):
+        return False
+    return not _is_in_network(pkt.src_ip, net) and _is_in_network(pkt.dst_ip, net)
+
+
 def is_noise_packet(pkt: PacketRecord, local_subnet: str | None = None) -> bool:
     """Devuelve True si origen o destino pertenecen a rangos de ruido de descubrimiento."""
     return is_noise_ip(pkt.src_ip, local_subnet=local_subnet) or is_noise_ip(
@@ -141,7 +176,9 @@ def extract_flow_windows(
 
     buckets: dict[tuple[float, str], list[PacketRecord]] = defaultdict(list)
     for pkt in packets:
-        if is_noise_packet(pkt, local_subnet=local_subnet):
+        if is_noise_packet(pkt, local_subnet=local_subnet) or is_inbound_service_reply(
+            pkt, local_subnet=local_subnet
+        ):
             continue
         bucket_start = float(math.floor(pkt.timestamp / window_seconds) * window_seconds)
         buckets[(bucket_start, pkt.src_ip)].append(pkt)
