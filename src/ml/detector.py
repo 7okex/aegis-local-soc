@@ -30,6 +30,7 @@ class AnomalyDetector:
 
         self.anomaly_threshold = float(ml_cfg.get("anomaly_threshold", -0.05))
         self.window_seconds = int(net_cfg.get("window_seconds", 10))
+        self.local_subnet: str | None = str(net_cfg.get("local_subnet", "")).strip() or None
         self.db_path = str(db_cfg.get("db_path", "data/soc.db"))
         self.model_path = Path(ml_cfg["model_path"])
         self.scaler_path = Path(ml_cfg["scaler_path"])
@@ -93,7 +94,11 @@ class AnomalyDetector:
     ) -> tuple[list[tuple[FlowWindow, float]], list[AlertRecord]]:
         """Ejecuta el pipeline completo PCAP -> FlowWindow -> Híbrido ML/Reglas -> SQLite."""
         packets = read_pcap(pcap_path)
-        windows = extract_flow_windows(packets, window_seconds=self.window_seconds)
+        windows = extract_flow_windows(
+            packets,
+            window_seconds=self.window_seconds,
+            local_subnet=self.local_subnet,
+        )
         scored = self.score_windows(windows)
         alerts = self._collect_and_persist_alerts(scored, persist=persist)
         return scored, alerts

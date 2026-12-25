@@ -23,8 +23,17 @@ FEATURE_NAMES: tuple[str, ...] = (
 )
 
 
-def is_noise_ip(ip: str) -> bool:
-    """Devuelve True si la IP es broadcast, multicast, link-local o no especificada."""
+def _parse_network(local_subnet: str | None) -> ipaddress.IPv4Network | ipaddress.IPv6Network | None:
+    if not local_subnet:
+        return None
+    try:
+        return ipaddress.ip_network(local_subnet.strip(), strict=False)
+    except ValueError:
+        return None
+
+
+def is_noise_ip(ip: str, local_subnet: str | None = None) -> bool:
+    """Devuelve True si la IP es broadcast, multicast, link-local, no especificada o broadcast de subred."""
     clean_ip = ip.strip().split("%", 1)[0]
     if not clean_ip or clean_ip == "255.255.255.255":
         return True
@@ -32,12 +41,25 @@ def is_noise_ip(ip: str) -> bool:
         addr = ipaddress.ip_address(clean_ip)
     except ValueError:
         return True
-    return addr.is_unspecified or addr.is_multicast or addr.is_link_local
+    if addr.is_unspecified or addr.is_multicast or addr.is_link_local:
+        return True
+    net = _parse_network(local_subnet)
+    if (
+        net is not None
+        and isinstance(addr, ipaddress.IPv4Address)
+        and isinstance(net, ipaddress.IPv4Network)
+        and net.prefixlen < 31
+        and addr == net.broadcast_address
+    ):
+        return True
+    return False
 
 
-def is_noise_packet(pkt: PacketRecord) -> bool:
+def is_noise_packet(pkt: PacketRecord, local_subnet: str | None = None) -> bool:
     """Devuelve True si origen o destino pertenecen a rangos de ruido de descubrimiento."""
-    return is_noise_ip(pkt.src_ip) or is_noise_ip(pkt.dst_ip)
+    return is_noise_ip(pkt.src_ip, local_subnet=local_subnet) or is_noise_ip(
+        pkt.dst_ip, local_subnet=local_subnet
+    )
 
 
 def compute_shannon_entropy(text: str) -> float:
@@ -111,6 +133,7 @@ def _build_flow_window(
 def extract_flow_windows(
     packets: Iterable[PacketRecord],
     window_seconds: int = 10,
+    local_subnet: str | None = None,
 ) -> list[FlowWindow]:
     """Agrupa paquetes en ventanas de `window_seconds` segundos por `src_ip`."""
     if window_seconds <= 0:
@@ -118,7 +141,7 @@ def extract_flow_windows(
 
     buckets: dict[tuple[float, str], list[PacketRecord]] = defaultdict(list)
     for pkt in packets:
-        if is_noise_packet(pkt):
+        if is_noise_packet(pkt, local_subnet=local_subnet):
             continue
         bucket_start = float(math.floor(pkt.timestamp / window_seconds) * window_seconds)
         buckets[(bucket_start, pkt.src_ip)].append(pkt)

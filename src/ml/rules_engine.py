@@ -47,6 +47,8 @@ def evaluate_rules(flow: FlowWindow) -> list[RuleMatch]:
         and flow.unique_dst_ports <= 3
         and flow.dns_query_count == 0
         and flow.byte_count < 500_000
+        and flow.syn_ack_ratio >= 0.25
+        and flow.avg_packet_size <= 300.0
     ):
         matches.append(
             RuleMatch(

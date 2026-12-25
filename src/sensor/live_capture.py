@@ -160,13 +160,18 @@ def _flush_packets(
     detector: AnomalyDetector,
     window_seconds: int,
     persist: bool,
+    local_subnet: str | None = None,
 ) -> tuple[int, list[AlertRecord]]:
     """Evalúa un lote de paquetes cerrados con IsolationForest y guarda alertas NEW."""
     packet_list = list(packets)
     if not packet_list:
         return 0, []
 
-    windows = extract_flow_windows(packet_list, window_seconds=window_seconds)
+    windows = extract_flow_windows(
+        packet_list,
+        window_seconds=window_seconds,
+        local_subnet=local_subnet,
+    )
     alerts = detector.detect_anomalies(windows, persist=persist)
     for alert in alerts:
         print(
@@ -189,6 +194,7 @@ def run_live_capture(
 
     target_interface = interface or str(net_cfg.get("interface", "eth0"))
     window_seconds = int(net_cfg.get("window_seconds", 10))
+    local_subnet = str(net_cfg.get("local_subnet", "")).strip() or None
     detector = AnomalyDetector(config_path=config_path)
 
     cmd = build_tshark_command(
@@ -220,7 +226,7 @@ def run_live_capture(
         assert proc.stdout is not None
         for line in proc.stdout:
             record = parse_tshark_line(line)
-            if record is None or is_noise_packet(record):
+            if record is None or is_noise_packet(record, local_subnet=local_subnet):
                 continue
 
             bucket_ts = float(math.floor(record.timestamp / window_seconds) * window_seconds)
@@ -230,7 +236,7 @@ def run_live_capture(
             for old_bucket in completed:
                 batch = buckets.pop(old_bucket)
                 win_count, batch_alerts = _flush_packets(
-                    batch, detector=detector, window_seconds=window_seconds, persist=persist
+                    batch, detector=detector, window_seconds=window_seconds, persist=persist, local_subnet=local_subnet
                 )
                 total_windows += win_count
                 all_alerts.extend(batch_alerts)
@@ -253,7 +259,7 @@ def run_live_capture(
         for remaining_bucket in sorted(buckets.keys()):
             batch = buckets.pop(remaining_bucket)
             win_count, batch_alerts = _flush_packets(
-                batch, detector=detector, window_seconds=window_seconds, persist=persist
+                batch, detector=detector, window_seconds=window_seconds, persist=persist, local_subnet=local_subnet
             )
             total_windows += win_count
             all_alerts.extend(batch_alerts)
@@ -284,6 +290,7 @@ def record_baseline(
     net_cfg = settings.get("network", {})
     target_interface = interface or str(net_cfg.get("interface", "eth0"))
     window_seconds = int(net_cfg.get("window_seconds", 10))
+    local_subnet = str(net_cfg.get("local_subnet", "")).strip() or None
 
     cmd = build_tshark_command(
         interface=target_interface,
@@ -310,7 +317,7 @@ def record_baseline(
         assert proc.stdout is not None
         for line in proc.stdout:
             record = parse_tshark_line(line)
-            if record is None or is_noise_packet(record):
+            if record is None or is_noise_packet(record, local_subnet=local_subnet):
                 continue
             captured_packets.append(record)
         proc.wait()
@@ -333,7 +340,7 @@ def record_baseline(
         if proc.stderr:
             proc.stderr.close()
 
-    windows = extract_flow_windows(captured_packets, window_seconds=window_seconds)
+    windows = extract_flow_windows(captured_packets, window_seconds=window_seconds, local_subnet=local_subnet)
     if not windows:
         raise RuntimeError(
             "No se capturó tráfico unicast válido para construir ventanas de baseline. "
@@ -419,19 +426,27 @@ def aggregate_packets_to_windows(
     packets: list[dict[str, _Any]],
     window_start: str,
     window_end: str,
+    local_subnet: str | None = None,
 ) -> list[_FlowWindow]:
     """Agrupa paquetes crudos por IP de origen en objetos FlowWindow de 8 métricas."""
+    from src.sensor.feature_extractor import is_noise_ip as _is_noise_ip
+
     grouped: dict[str, list[dict[str, _Any]]] = _defaultdict(list)
     for pkt in packets:
         src = str(pkt.get("src_ip") or "").strip()
-        if src:
-            grouped[src].append(pkt)
+        dst = str(pkt.get("dst_ip") or "").strip()
+        if not src or _is_noise_ip(src, local_subnet=local_subnet):
+            continue
+        if dst and _is_noise_ip(dst, local_subnet=local_subnet):
+            continue
+        grouped[src].append(pkt)
 
     windows: list[_FlowWindow] = []
     for src_ip, pkts in grouped.items():
         pkt_count = len(pkts)
         byte_count = sum(int(p.get("length", 60) or 60) for p in pkts)
-        dst_ips = {str(p.get("dst_ip")) for p in pkts if p.get("dst_ip")}
+        dst_ip_counts = _Counter(str(p.get("dst_ip")).strip() for p in pkts if p.get("dst_ip"))
+        dst_ips = set(dst_ip_counts.keys())
         dst_ports = {int(p.get("dst_port")) for p in pkts if p.get("dst_port") is not None}
         syn_count = sum(
             1 for p in pkts if str(p.get("tcp_flags", "")).upper() in {"S", "SYN", "0x0002", "2"}
@@ -442,12 +457,12 @@ def aggregate_packets_to_windows(
             if "A" in str(p.get("tcp_flags", "")).upper()
             or str(p.get("tcp_flags", "")) in {"0x0010", "16"}
         )
-        syn_ack_ratio = round(syn_count / max(ack_count, 1), 3)
+        syn_ack_ratio = round(syn_count / (ack_count + 1), 6)
         avg_pkt_size = round(byte_count / max(pkt_count, 1), 2)
 
         dns_queries = [str(p.get("dns_qry") or "") for p in pkts if p.get("dns_qry")]
         max_ent = max((compute_shannon_entropy(q.split(".")[0]) for q in dns_queries), default=0.0)
-        dst_sample = next(iter(dst_ips), "0.0.0.0")
+        dst_sample = dst_ip_counts.most_common(1)[0][0] if dst_ip_counts else "0.0.0.0"
 
         windows.append(
             _FlowWindow(
@@ -468,17 +483,40 @@ def aggregate_packets_to_windows(
     return windows
 
 
-def _score_window_ml(window: _FlowWindow, model_path: str = "models/isolation_forest.joblib") -> float:
-    """Evalúa score de anomalía con IsolationForest entrenado o baseline estadístico."""
+_ML_PAIR_CACHE: dict[tuple[str, int, str, int], tuple[_Any, _Any]] = {}
+
+
+def _load_ml_pair(model_file: _Path, scaler_file: _Path) -> tuple[_Any, _Any]:
+    """Carga y cachea (IsolationForest, StandardScaler) invalidando por mtime."""
+    import joblib
+
+    key = (
+        str(model_file.resolve()),
+        model_file.stat().st_mtime_ns,
+        str(scaler_file.resolve()),
+        scaler_file.stat().st_mtime_ns,
+    )
+    if key not in _ML_PAIR_CACHE:
+        _ML_PAIR_CACHE.clear()
+        _ML_PAIR_CACHE[key] = (joblib.load(model_file), joblib.load(scaler_file))
+    return _ML_PAIR_CACHE[key]
+
+
+def _score_window_ml(
+    window: _FlowWindow,
+    model_path: str = "data/models/isolation_forest.joblib",
+    scaler_path: str | None = None,
+) -> float:
+    """Evalúa score de anomalía con IsolationForest + StandardScaler (paridad con AnomalyDetector)."""
     mfile = _Path(model_path)
-    if mfile.is_file():
+    sfile = _Path(scaler_path) if scaler_path else mfile.with_name("scaler.joblib")
+    if mfile.is_file() and sfile.is_file():
         try:
-            import joblib
             import numpy as np
 
-            clf = joblib.load(mfile)
+            clf, scaler = _load_ml_pair(mfile, sfile)
             feats = window.to_feature_dict()
-            vec = np.array(
+            vec = np.asarray(
                 [[
                     feats["packet_count"],
                     feats["byte_count"],
@@ -489,9 +527,10 @@ def _score_window_ml(window: _FlowWindow, model_path: str = "models/isolation_fo
                     feats["dns_query_count"],
                     feats["max_dns_entropy"],
                 ]],
-                dtype=float,
+                dtype=np.float64,
             )
-            return float(clf.decision_function(vec)[0])
+            vec_scaled = scaler.transform(vec)
+            return float(clf.decision_function(vec_scaled)[0])
         except Exception:
             pass
 
@@ -506,6 +545,9 @@ def process_packet_batch(
     window_start: str | None = None,
     window_end: str | None = None,
     anomaly_threshold: float = -0.05,
+    local_subnet: str | None = None,
+    model_path: str = "data/models/isolation_forest.joblib",
+    scaler_path: str | None = None,
 ) -> dict[str, _Any]:
     """Procesa un lote de paquetes de 10s, detecta anomalías, enriquece CTI y persiste en SQLite."""
     from src.db.database import ensure_schema
@@ -515,7 +557,7 @@ def process_packet_batch(
     w_start = window_start or now_iso
     w_end = window_end or now_iso
 
-    windows = aggregate_packets_to_windows(packets, w_start, w_end)
+    windows = aggregate_packets_to_windows(packets, w_start, w_end, local_subnet=local_subnet)
     alerts_created = 0
     critical_notified = 0
 
@@ -523,7 +565,7 @@ def process_packet_batch(
         cols = {row[1] for row in conn.execute("PRAGMA table_info(alerts)").fetchall()}
         for win in windows:
             matches = _evaluate_rules(win)
-            raw_ml = _score_window_ml(win)
+            raw_ml = _score_window_ml(win, model_path=model_path, scaler_path=scaler_path)
             hybrid_score = _combine_hybrid_score(raw_ml, matches)
             cti_src = _enrich_ip(win.src_ip, db_path=db_path, allow_external_lookup=False)
             cti_dst = _enrich_ip(win.dst_ip_sample, db_path=db_path, allow_external_lookup=False)
