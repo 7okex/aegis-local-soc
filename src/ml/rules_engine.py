@@ -64,7 +64,17 @@ def evaluate_rules(flow: FlowWindow) -> list[RuleMatch]:
         )
 
     # RULE-003: DNS Tunneling o dominios DGA por entropía de Shannon (T1071.004)
-    if flow.max_dns_entropy >= 3.6 and flow.dns_query_count >= 5:
+    high_ent_count = getattr(flow, "high_entropy_dns_count", None)
+    dns_volume_ok = (
+        high_ent_count >= 5 if high_ent_count is not None else flow.dns_query_count >= 5
+    )
+    if flow.max_dns_entropy >= 3.6 and dns_volume_ok:
+        detail = (
+            f"{high_ent_count} subdominios únicos de alta entropía "
+            f"({flow.dns_query_count} consultas DNS)"
+            if high_ent_count is not None
+            else f"{flow.dns_query_count} consultas DNS"
+        )
         matches.append(
             RuleMatch(
                 rule_id="RULE-003",
@@ -72,7 +82,7 @@ def evaluate_rules(flow: FlowWindow) -> list[RuleMatch]:
                 severity="CRITICAL",
                 description=(
                     f"Posible DGA/DNS Tunneling: entropía máxima={flow.max_dns_entropy:.2f} "
-                    f"en {flow.dns_query_count} consultas DNS."
+                    f"en {detail}."
                 ),
                 score_penalty=-0.20,
             )
@@ -100,14 +110,34 @@ def evaluate_rules(flow: FlowWindow) -> list[RuleMatch]:
         )
 
     # RULE-005: Inundación de paquetes / Denegación de Servicio (T1498)
+    # 1) Descarga ACK concentrada (1-2 IPs): mantiene techo estricto < 1500 pkts y < 50 DNS
     is_download_ack_stream = (
-        flow.syn_ack_ratio == 0.0
-        and flow.avg_packet_size <= 80.0
-        and flow.unique_dst_ports <= 2
-        and flow.dns_query_count == 0
-        and flow.packet_count < 1500
+        flow.packet_count < 1500
+        and flow.syn_ack_ratio < 0.25
+        and flow.dns_query_count < 50
+        and flow.avg_packet_size <= 150.0
+        and flow.unique_dst_ports <= 5
     )
-    if flow.packet_count >= 300 and flow.avg_packet_size < 900.0 and not is_download_ack_stream:
+    # 2) Navegación multi-destino (CDNs/HTTPS/QUIC): tolera ráfagas pesadas si hay
+    #    dispersión real (>= 5 IPs), baja tasa SYN/ACK y DNS proporcional (<= 25% pkts)
+    is_multi_cdn_browsing = (
+        flow.syn_ack_ratio < 0.25
+        and flow.avg_packet_size < 900.0
+        and (
+            (flow.unique_dst_ips >= 3 and flow.packet_count < 1500 and flow.dns_query_count < 50)
+            or (
+                flow.unique_dst_ips >= 5
+                and flow.packet_count < 3000
+                and flow.dns_query_count < 200
+                and flow.dns_query_count <= flow.packet_count * 0.25
+            )
+        )
+    )
+    if (
+        flow.packet_count >= 300
+        and flow.avg_packet_size < 900.0
+        and not (is_download_ack_stream or is_multi_cdn_browsing)
+    ):
         matches.append(
             RuleMatch(
                 rule_id="RULE-005",

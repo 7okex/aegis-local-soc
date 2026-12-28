@@ -218,3 +218,272 @@ def test_rule_004_and_rule_005_ignore_multi_cdn_browsing_and_download_ack_stream
     assert not any(r.rule_id == "RULE-005" for r in evaluate_rules(ack_stream))
     assert any(r.rule_id == "RULE-005" for r in evaluate_rules(syn_flood))
     assert any(r.rule_id == "RULE-005" for r in evaluate_rules(huge_ack_flood))
+
+
+def test_rule_003_ignores_repeated_aws_alb_cname_and_detects_unique_dga() -> None:
+    alb = "enti-moodle-pro-alb-1449425308.eu-west-1.elb.amazonaws.com"
+    benign_qnames = [alb] * 6 + [
+        "campus.enti.cat",
+        "campus.enti.cat",
+        "campus.enti.cat",
+        "fonts.googleapis.com",
+        "fonts.googleapis.com",
+        "fonts.gstatic.com",
+        "fonts.gstatic.com",
+        "cdn.jsdelivr.net",
+        "cdn.jsdelivr.net",
+    ]
+    benign_pkts = [
+        PacketRecord(
+            timestamp=1700000200.0 + idx * 0.1,
+            src_ip="192.168.0.47",
+            dst_ip="8.8.8.8",
+            length=90,
+            dst_port=53,
+            is_dns_query=True,
+            dns_qname=qname,
+        )
+        for idx, qname in enumerate(benign_qnames)
+    ]
+    benign_win = extract_flow_windows(benign_pkts, window_seconds=10)[0]
+    assert benign_win.dns_query_count == 15
+    assert benign_win.max_dns_entropy >= 4.0
+    assert benign_win.high_entropy_dns_count == 1
+    assert len(benign_win.to_feature_dict()) == 8
+    assert "high_entropy_dns_count" not in benign_win.to_feature_dict()
+    assert "high_entropy_dns_count" not in benign_win.model_dump()
+    assert not any(r.rule_id == "RULE-003" for r in evaluate_rules(benign_win))
+
+    dga_labels = [
+        "a8f3k9m2p5q1z7w4",
+        "b7g4j0n3r6t2y8v5",
+        "c6h5l1o4s7u3x9a2",
+        "d5i6m2p8t4v0w1z7",
+        "e4j7n3q9u5w1x2a8",
+        "f3k8o4r0v6x2y7b9",
+    ]
+    dga_pkts = [
+        PacketRecord(
+            timestamp=1700000210.0 + idx * 0.1,
+            src_ip="192.168.0.77",
+            dst_ip="8.8.8.8",
+            length=95,
+            dst_port=53,
+            is_dns_query=True,
+            dns_qname=f"{label}.evil.xyz",
+        )
+        for idx, label in enumerate(dga_labels)
+    ]
+    dga_win = extract_flow_windows(dga_pkts, window_seconds=10)[0]
+    assert dga_win.high_entropy_dns_count == 6
+    assert any(r.rule_id == "RULE-003" for r in evaluate_rules(dga_win))
+
+    # FlowWindow sintetico sin high_entropy_dns_count mantiene fallback (compatibilidad test_stage6)
+    legacy_win = benign_win.model_copy(update={"high_entropy_dns_count": None})
+    assert any(r.rule_id == "RULE-003" for r in evaluate_rules(legacy_win))
+
+
+def test_rule_005_ignores_browsing_with_residual_syn_dns_keeps_floods() -> None:
+    download_with_syn_dns = FlowWindow(
+        window_start="2026-12-25T17:30:00Z",
+        window_end="2026-12-25T17:30:10Z",
+        src_ip="192.168.0.47",
+        dst_ip_sample="212.145.44.176",
+        packet_count=600,
+        byte_count=66_000,
+        unique_dst_ips=2,
+        unique_dst_ports=3,
+        syn_ack_ratio=0.02,
+        avg_packet_size=110.0,
+        dns_query_count=2,
+        max_dns_entropy=2.4,
+    )
+    multi_cdn_browsing = download_with_syn_dns.model_copy(
+        update={
+            "packet_count": 450,
+            "byte_count": 157_500,
+            "unique_dst_ips": 8,
+            "syn_ack_ratio": 0.06,
+            "avg_packet_size": 350.0,
+            "dns_query_count": 18,
+        }
+    )
+    udp_flood = download_with_syn_dns.model_copy(
+        update={
+            "packet_count": 500,
+            "byte_count": 200_000,
+            "unique_dst_ips": 1,
+            "unique_dst_ports": 1,
+            "syn_ack_ratio": 0.0,
+            "avg_packet_size": 400.0,
+            "dns_query_count": 0,
+        }
+    )
+    dns_flood = download_with_syn_dns.model_copy(
+        update={
+            "packet_count": 400,
+            "byte_count": 40_000,
+            "unique_dst_ips": 1,
+            "unique_dst_ports": 1,
+            "syn_ack_ratio": 0.0,
+            "avg_packet_size": 100.0,
+            "dns_query_count": 300,
+        }
+    )
+
+    assert not any(r.rule_id == "RULE-005" for r in evaluate_rules(download_with_syn_dns))
+    assert not any(r.rule_id == "RULE-005" for r in evaluate_rules(multi_cdn_browsing))
+    assert any(r.rule_id == "RULE-005" for r in evaluate_rules(udp_flood))
+    assert any(r.rule_id == "RULE-005" for r in evaluate_rules(dns_flood))
+
+
+def test_aggregate_packets_to_windows_counts_unique_high_entropy_dns() -> None:
+    alb = "enti-moodle-pro-alb-1449425308.eu-west-1.elb.amazonaws.com"
+    benign_qnames = [alb] * 6 + [
+        "campus.enti.cat",
+        "campus.enti.cat",
+        "campus.enti.cat",
+        "fonts.googleapis.com",
+        "fonts.googleapis.com",
+        "fonts.gstatic.com",
+        "fonts.gstatic.com",
+        "cdn.jsdelivr.net",
+        "cdn.jsdelivr.net",
+    ]
+    benign_pkts = [
+        {
+            "src_ip": "192.168.0.47",
+            "dst_ip": "8.8.8.8",
+            "length": 90,
+            "dst_port": 53,
+            "dns_qry": qname,
+        }
+        for qname in benign_qnames
+    ]
+    benign_win = aggregate_packets_to_windows(
+        benign_pkts,
+        "2026-12-25T17:40:00Z",
+        "2026-12-25T17:40:10Z",
+        local_subnet="192.168.0.0/24",
+    )[0]
+    assert benign_win.dns_query_count == 15
+    assert benign_win.max_dns_entropy >= 4.0
+    assert benign_win.high_entropy_dns_count == 1
+    assert not any(r.rule_id == "RULE-003" for r in evaluate_rules(benign_win))
+
+    dga_labels = [
+        "a8f3k9m2p5q1z7w4",
+        "b7g4j0n3r6t2y8v5",
+        "c6h5l1o4s7u3x9a2",
+        "d5i6m2p8t4v0w1z7",
+        "e4j7n3q9u5w1x2a8",
+        "f3k8o4r0v6x2y7b9",
+    ]
+    dga_pkts = [
+        {
+            "src_ip": "192.168.0.77",
+            "dst_ip": "8.8.8.8",
+            "length": 95,
+            "dst_port": 53,
+            "dns_qry": f"{label}.evil.xyz",
+        }
+        for label in dga_labels
+    ]
+    dga_win = aggregate_packets_to_windows(
+        dga_pkts,
+        "2026-12-25T17:40:10Z",
+        "2026-12-25T17:40:20Z",
+        local_subnet="192.168.0.0/24",
+    )[0]
+    assert dga_win.high_entropy_dns_count == 6
+    assert any(r.rule_id == "RULE-003" for r in evaluate_rules(dga_win))
+
+
+def test_rule_005_allows_heavy_multi_cdn_browsing_blocks_distributed_floods() -> None:
+    burst_cloudfront = FlowWindow(
+        window_start="2026-12-25T17:57:50Z",
+        window_end="2026-12-25T17:58:00Z",
+        src_ip="192.168.0.47",
+        dst_ip_sample="52.222.132.28",
+        packet_count=1818,
+        byte_count=538_325,
+        unique_dst_ips=78,
+        unique_dst_ports=7,
+        syn_ack_ratio=0.114,
+        avg_packet_size=296.1,
+        dns_query_count=113,
+        max_dns_entropy=3.81,
+        high_entropy_dns_count=3,
+    )
+    burst_google = burst_cloudfront.model_copy(
+        update={
+            "dst_ip_sample": "142.251.150.4",
+            "packet_count": 795,
+            "byte_count": 254_511,
+            "unique_dst_ips": 31,
+            "unique_dst_ports": 18,
+            "syn_ack_ratio": 0.101,
+            "avg_packet_size": 320.1,
+            "dns_query_count": 90,
+            "max_dns_entropy": 4.19,
+            "high_entropy_dns_count": 2,
+        }
+    )
+    burst_cdn = burst_cloudfront.model_copy(
+        update={
+            "dst_ip_sample": "212.145.44.172",
+            "packet_count": 1669,
+            "byte_count": 517_526,
+            "unique_dst_ips": 20,
+            "unique_dst_ports": 10,
+            "syn_ack_ratio": 0.062,
+            "avg_packet_size": 310.1,
+            "dns_query_count": 41,
+            "max_dns_entropy": 3.85,
+            "high_entropy_dns_count": 1,
+        }
+    )
+    light_3ip_browsing = burst_cloudfront.model_copy(
+        update={
+            "packet_count": 450,
+            "byte_count": 157_500,
+            "unique_dst_ips": 3,
+            "unique_dst_ports": 4,
+            "syn_ack_ratio": 0.05,
+            "avg_packet_size": 350.0,
+            "dns_query_count": 15,
+            "max_dns_entropy": 2.4,
+            "high_entropy_dns_count": 0,
+        }
+    )
+    dist_dns_flood = burst_cloudfront.model_copy(
+        update={
+            "packet_count": 400,
+            "byte_count": 40_000,
+            "unique_dst_ips": 6,
+            "unique_dst_ports": 1,
+            "syn_ack_ratio": 0.0,
+            "avg_packet_size": 100.0,
+            "dns_query_count": 300,
+            "max_dns_entropy": 2.5,
+            "high_entropy_dns_count": 0,
+        }
+    )
+    dist_massive_flood = burst_cloudfront.model_copy(
+        update={
+            "packet_count": 3500,
+            "byte_count": 1_050_000,
+            "unique_dst_ips": 20,
+            "unique_dst_ports": 2,
+            "syn_ack_ratio": 0.0,
+            "avg_packet_size": 300.0,
+            "dns_query_count": 10,
+            "max_dns_entropy": 2.0,
+            "high_entropy_dns_count": 0,
+        }
+    )
+
+    for benign in (burst_cloudfront, burst_google, burst_cdn, light_3ip_browsing):
+        assert not any(r.rule_id == "RULE-005" for r in evaluate_rules(benign))
+    assert any(r.rule_id == "RULE-005" for r in evaluate_rules(dist_dns_flood))
+    assert any(r.rule_id == "RULE-005" for r in evaluate_rules(dist_massive_flood))

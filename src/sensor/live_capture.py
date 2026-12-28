@@ -184,9 +184,16 @@ def _flush_packets(
     )
     alerts = detector.detect_anomalies(windows, persist=persist)
     for alert in alerts:
+        import json as _alert_json
+        try:
+            _payload = _alert_json.loads(alert.features_json or "{}")
+            _rids = [r.get("rule_id") for r in _payload.get("matched_rules", []) if isinstance(r, dict)]
+        except ValueError:
+            _rids = []
+        _rule_tag = f" rules={_rids}" if _rids else " rules=[ML]"
         print(
             f"[ALERTA NEW] id={alert.id} ts={alert.timestamp} src_ip={alert.src_ip} "
-            f"dst={alert.dst_ip_sample} score={alert.anomaly_score:+.6f}"
+            f"dst={alert.dst_ip_sample} score={alert.anomaly_score:+.6f}{_rule_tag}"
         )
     return len(windows), alerts
 
@@ -432,6 +439,12 @@ def compute_shannon_entropy(text: str) -> float:
     return round(-sum((c / length) * _math.log2(c / length) for c in counts.values()), 4)
 
 
+from src.sensor.feature_extractor import (
+    HIGH_ENTROPY_DNS_THRESHOLD as _HIGH_ENTROPY_DNS_THRESHOLD,
+    compute_subdomain_entropy as _compute_subdomain_entropy,
+)
+
+
 def aggregate_packets_to_windows(
     packets: list[dict[str, _Any]],
     window_start: str,
@@ -503,6 +516,16 @@ def aggregate_packets_to_windows(
         max_ent = max((compute_shannon_entropy(q.split(".")[0]) for q in dns_queries), default=0.0)
         dst_sample = dst_ip_counts.most_common(1)[0][0] if dst_ip_counts else "0.0.0.0"
 
+        high_ent_labels: set[str] = set()
+        for p in pkts:
+            raw_q = str(p.get("dns_qry") or p.get("dns_qname") or "").strip().rstrip(".").lower()
+            if not raw_q:
+                continue
+            label = raw_q.split(".")[0]
+            if label and _compute_subdomain_entropy(raw_q) >= _HIGH_ENTROPY_DNS_THRESHOLD:
+                high_ent_labels.add(label)
+        high_ent_dns_count = len(high_ent_labels)
+
         windows.append(
             _FlowWindow(
                 window_start=window_start,
@@ -517,6 +540,7 @@ def aggregate_packets_to_windows(
                 avg_packet_size=avg_pkt_size,
                 dns_query_count=len(dns_queries),
                 max_dns_entropy=max_ent,
+                high_entropy_dns_count=high_ent_dns_count,
             )
         )
     return windows

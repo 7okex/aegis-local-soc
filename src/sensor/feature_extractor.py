@@ -56,6 +56,7 @@ def is_noise_ip(ip: str, local_subnet: str | None = None) -> bool:
 
 
 SERVICE_REPLY_PORTS: frozenset[int] = frozenset({53, 80, 123, 443, 853})
+HIGH_ENTROPY_DNS_THRESHOLD: float = 3.6
 
 
 def _is_in_network(
@@ -144,9 +145,17 @@ def _build_flow_window(
     avg_packet_size = round(byte_count / packet_count, 6) if packet_count > 0 else 0.0
 
     dns_query_count = sum(1 for pkt in packets if pkt.is_dns_query)
-    max_dns_entropy = max(
-        (compute_subdomain_entropy(pkt.dns_qname) for pkt in packets if pkt.dns_qname),
-        default=0.0,
+    dns_entropies = [
+        (
+            pkt.dns_qname.strip().rstrip(".").lower().split(".")[0],
+            compute_subdomain_entropy(pkt.dns_qname),
+        )
+        for pkt in packets
+        if pkt.dns_qname
+    ]
+    max_dns_entropy = max((ent for _, ent in dns_entropies), default=0.0)
+    high_entropy_dns_count = len(
+        {label for label, ent in dns_entropies if label and ent >= HIGH_ENTROPY_DNS_THRESHOLD}
     )
 
     return FlowWindow(
@@ -162,6 +171,7 @@ def _build_flow_window(
         avg_packet_size=avg_packet_size,
         dns_query_count=dns_query_count,
         max_dns_entropy=max_dns_entropy,
+        high_entropy_dns_count=high_entropy_dns_count,
     )
 
 

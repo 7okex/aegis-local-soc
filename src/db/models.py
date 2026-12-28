@@ -32,6 +32,13 @@ class FlowWindow(BaseModel):
         ..., ge=0.0, description="Entropía de Shannon máxima de subdominios consultados"
     )
 
+    high_entropy_dns_count: Optional[int] = Field(
+        default=None,
+        ge=0,
+        exclude=True,
+        description="Subdominios unicos con entropia >= 3.6 (excluido del vector ML)",
+    )
+
     def to_feature_dict(self) -> dict[str, int | float]:
         """Devuelve el diccionario ordenado con las 8 features numéricas del modelo ML."""
         return {
