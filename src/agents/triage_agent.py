@@ -82,10 +82,16 @@ def create_triage_agent(
 
 def _sanitize_untrusted_text(value: Any) -> str:
     """Neutraliza etiquetas de cierre y caracteres de control en telemetría de red no confiable."""
+    import re
+
     text = str(value if value is not None else "")
-    text = text.replace("</UNTRUSTED_NETWORK_TELEMETRY>", "[/UNTRUSTED_NETWORK_TELEMETRY]")
-    text = text.replace("<UNTRUSTED_NETWORK_TELEMETRY>", "[UNTRUSTED_NETWORK_TELEMETRY]")
-    return "".join(ch for ch in text if ch >= " " or ch in "\t")
+    text = "".join(ch for ch in text if ch >= " " or ch in "\t")
+    return re.sub(
+        r"<\s*(/?)\s*UNTRUSTED_NETWORK_TELEMETRY[^>]*>",
+        r"[\1UNTRUSTED_NETWORK_TELEMETRY]",
+        text,
+        flags=re.IGNORECASE,
+    )
 
 
 def build_triage_prompt(alert: dict[str, Any]) -> str:

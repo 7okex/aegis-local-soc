@@ -21,7 +21,7 @@ reports/*.md
 !reports/.gitkeep
 
 # Artefactos de ML entrenados y capturas de red
-data/models/*.joblib
+data/models/*.joblib*
 data/models/*.pkl
 data/sample_pcaps/*.pcap
 data/sample_pcaps/*.pcapng

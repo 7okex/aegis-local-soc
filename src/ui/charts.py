@@ -56,7 +56,7 @@ def _render_mitre_altair_chart(alerts: list[dict[str, Any]]) -> None:
         .properties(height=250, background="transparent")
         .configure_view(strokeWidth=0)
     )
-    st.altair_chart(chart, use_container_width=True)
+    st.altair_chart(chart, width="stretch")
 
 
 def _render_anomaly_timeline_chart(alerts: list[dict[str, Any]]) -> None:
@@ -121,7 +121,7 @@ def _render_anomaly_timeline_chart(alerts: list[dict[str, Any]]) -> None:
     )
 
     layered = (line + points + threshold).properties(height=250, background="transparent").configure_view(strokeWidth=0)
-    st.altair_chart(layered, use_container_width=True)
+    st.altair_chart(layered, width="stretch")
 
 
 def _render_8_features_chart(raw_features_json: Any) -> None:
@@ -180,4 +180,4 @@ def _render_8_features_chart(raw_features_json: Any) -> None:
         )
     )
     layered = (bars + text).properties(height=270, background="transparent").configure_view(strokeWidth=0)
-    st.altair_chart(layered, use_container_width=True)
+    st.altair_chart(layered, width="stretch")

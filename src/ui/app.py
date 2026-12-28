@@ -124,13 +124,13 @@ def main() -> None:
 
         st.divider()
 
-        if st.button("Ejecutar triaje", type="primary", use_container_width=True):
+        if st.button("Ejecutar triaje", type="primary", width="stretch"):
             res = run_autonomous_triage_pipeline(db_path=db_path, use_llm=use_ollama)
             st.toast(f"Triaje completado: {res['triaged']} alertas, {res['proposals']} propuestas.")
             st.rerun()
 
         with st.expander("Herramientas y simulación", expanded=False):
-            if st.button("Simular escenario Purple Team", use_container_width=True):
+            if st.button("Simular escenario Purple Team", width="stretch"):
                 try:
                     from scripts.purple_team_sim import run_purple_team_replay
 
@@ -146,7 +146,7 @@ def main() -> None:
                     st.error(f"Error en simulación: {exc}")
                 st.rerun()
 
-            if st.button("Ejecutar Threat Hunting", use_container_width=True):
+            if st.button("Ejecutar Threat Hunting", width="stretch"):
                 try:
                     from src.agents.hunter_agent import run_proactive_hunt
 
@@ -158,7 +158,7 @@ def main() -> None:
                     st.error(f"Error en Threat Hunting: {exc}")
                 st.rerun()
 
-            if st.button("Actualizar inteligencia OSINT", use_container_width=True):
+            if st.button("Actualizar inteligencia OSINT", width="stretch"):
                 try:
                     from src.cti.enricher import sync_osint_feeds
 
@@ -168,7 +168,7 @@ def main() -> None:
                 except Exception as exc:
                     st.error(f"Error CTI: {exc}")
 
-            if st.button("Exportar informe ENS", use_container_width=True):
+            if st.button("Exportar informe ENS", width="stretch"):
                 try:
                     from scripts.export_incident_report import export_report_to_file
 
@@ -231,7 +231,7 @@ def main() -> None:
             cap_win = c_win.number_input("Ventanas", min_value=1, max_value=10, value=1, step=1)
             c_btn.markdown("<div style='height: 1.7rem;'></div>", unsafe_allow_html=True)
 
-            if c_btn.button("Iniciar captura", type="primary", use_container_width=True):
+            if c_btn.button("Iniciar captura", type="primary", width="stretch"):
                 chosen_id, chosen_label = ifaces[sel_iface_idx]
                 with st.spinner(f"Capturando en {chosen_label}..."):
                     cap_res = _run_live_tshark_capture(
@@ -287,7 +287,7 @@ def main() -> None:
                         "Diagnóstico": str(a.get("agent_summary") or "")[:95],
                     }
                 )
-            st.dataframe(pd.DataFrame(table_rows), use_container_width=True, hide_index=True)
+            st.dataframe(pd.DataFrame(table_rows), width="stretch", hide_index=True)
         else:
             st.info("No hay incidencias que coincidan con el filtro seleccionado.")
 
@@ -300,7 +300,7 @@ def main() -> None:
 
         head_l, head_r = st.columns([3.0, 1.4])
         head_l.markdown("#### Propuestas pendientes de aprobación")
-        if pending_list and head_r.button("Actualizar playbooks a D3FEND", use_container_width=True):
+        if pending_list and head_r.button("Actualizar playbooks a D3FEND", width="stretch"):
             n_up = _upgrade_pending_soar_to_d3fend(db_path=db_path, use_llm=use_ollama)
             st.toast(f"{n_up} propuestas actualizadas a MITRE D3FEND.")
             st.rerun()
@@ -325,11 +325,11 @@ def main() -> None:
                         st.code(cmd, language="bash")
 
                     b_app, b_rej, _ = st.columns([1.1, 1.1, 3.2])
-                    if b_app.button("Aprobar y aplicar", key=f"app_{pid}", type="primary", use_container_width=True):
+                    if b_app.button("Aprobar y aplicar", key=f"app_{pid}", type="primary", width="stretch"):
                         msg = apply_human_decision(db_path, pid, "EXECUTED", mode=active_mode_code)
                         st.toast(msg)
                         st.rerun()
-                    if b_rej.button("Rechazar", key=f"rej_{pid}", use_container_width=True):
+                    if b_rej.button("Rechazar", key=f"rej_{pid}", width="stretch"):
                         msg = apply_human_decision(db_path, pid, "REJECTED", mode=active_mode_code)
                         st.toast(msg)
                         st.rerun()
@@ -387,7 +387,7 @@ def main() -> None:
                         for p in history_list[:50]
                     ]
                 )
-                st.dataframe(hist_df, use_container_width=True, hide_index=True)
+                st.dataframe(hist_df, width="stretch", hide_index=True)
 
     # =======================================================================
     # TAB 3: ANÁLISIS FORENSE (VECTOR DE 8 CARACTERÍSTICAS ML)
@@ -416,7 +416,7 @@ def main() -> None:
                 vec_df = pd.DataFrame(
                     [{"Característica": k, "Valor": round(v, 4)} for k, v in parsed_vec.items()]
                 )
-                st.dataframe(vec_df, use_container_width=True, hide_index=True)
+                st.dataframe(vec_df, width="stretch", hide_index=True)
                 st.caption(inspected.get("agent_summary") or "Pendiente de triaje.")
 
     # =======================================================================
@@ -476,7 +476,7 @@ def main() -> None:
         with st.expander("Registro de auditoría (ENS)", expanded=False):
             logs = fetch_audit_logs(db_path, limit=120)
             if logs:
-                st.dataframe(pd.DataFrame(logs), use_container_width=True, hide_index=True)
+                st.dataframe(pd.DataFrame(logs), width="stretch", hide_index=True)
             else:
                 st.info("Sin eventos registrados en audit_log.")
 

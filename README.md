@@ -236,3 +236,26 @@ tests/test_stage10_hunter.py    -> 2 passed (Coeficiente de variación C2 y caza
 tests/test_stage11_v2_e2e.py    -> 3 passed (Escalado SOAR, sensor en vivo, cadena de ataque E2E)
 tests/test_stage12_architect.py -> 2 passed (Subredes CIDR DDoS, hardening sysctl y bloqueo DNS)
 ```
+
+---
+
+## Enfoque Open Source y Proveedores LLM
+
+El flujo completo funciona con software abierto y en local usando **Ollama** (`qwen2.5:7b`), **vLLM** o el modo determinista `heuristic` (sin modelo de lenguaje). El proveedor `enterprise_api` es estrictamente opcional mediante clave propia en `SOC_LLM_API_KEY`. La captura en vivo invoca `tshark` como binario externo del sistema vía subproceso, sin enlazar librerías GPL dentro del código Python.
+
+Consulta `config/settings.example.yaml` y `config/known_devices.example.json` como plantillas neutras.
+
+---
+
+## Limitaciones Conocidas y Roadmap
+
+- **Detección ML pura vs híbrida:** En la versión actual, `high_entropy_dns_count` se usa en el motor de reglas (`RULE-003`) pero sigue excluido del vector de 8 *features* de `IsolationForest`. Por ello, el ML puro separa bien anomalías de volumen/puertos (`ROC-AUC = 0.800` en la suite de evasiones de `scripts/benchmark_pipeline.py`), mientras que el túnel DNS recae hoy en las reglas deterministas.
+- **Roadmap `v2.3`:**
+  - **ML v2:** Incorporar subdominios únicos de alta entropía al vector ML y recalibrar el peso del baseline real en `src/ml/trainer.py`.
+  - **Ingesta opcional de Suricata (`eve.json`):** Perfil opcional (`--profile suricata`) para correlacionar firmas comunitarias ET Open y metadatos TLS/SSH/HTTP sin penalizar equipos ligeros (8 GB RAM).
+
+---
+
+## Licencia
+
+Distribuido bajo licencia **MIT**. Consulta el archivo [LICENSE](LICENSE) para más detalles.

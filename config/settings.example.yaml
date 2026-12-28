@@ -1,0 +1,42 @@
+network:
+  local_subnet: "192.168.1.0/24"
+  interface: "eth0"
+  window_seconds: 10
+  whitelist_ips:
+    - "127.0.0.1"
+    - "192.168.1.1"
+    - "8.8.8.8"
+    - "1.1.1.1"
+
+ml:
+  contamination: 0.05
+  random_state: 42
+  anomaly_threshold: -0.05
+  model_path: "data/models/isolation_forest.joblib"
+  scaler_path: "data/models/scaler.joblib"
+
+tenant:
+  site_id: "HomeLab-01"
+  operator_role: "Analista SOC"
+
+llm:
+  provider: "ollama"  # Valores: "ollama" | "vllm" | "enterprise_api" | "heuristic"
+  ollama_base_url: "[http://127.0.0.1:11434/v1](http://127.0.0.1:11434/v1)"
+  ollama_model: "qwen2.5:7b"
+  vllm_base_url: "[http://127.0.0.1:8000/v1](http://127.0.0.1:8000/v1)"
+  vllm_model: "Qwen/Qwen2.5-7B-Instruct"
+  enterprise_base_url: "[https://api.example.com/v1](https://api.example.com/v1)"  # Opcional con clave propia
+  enterprise_model: "your-model-name"
+  api_key_env_var: "SOC_LLM_API_KEY"
+
+database:
+  db_path: "data/soc.db"
+  known_devices_path: "config/known_devices.json"
+
+enforcement:
+  mode: "SIMULATED"  # Valores permitidos: SIMULATED | ACTIVE (requiere aprobacion humana previa)
+  firewall_backend: "ufw"
+
+compliance:
+  retention_days: 30
+  audit_enabled: true
